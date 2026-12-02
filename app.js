@@ -1,17 +1,37 @@
 // ============================================================
-// STUDY ORDER — APP.JS (COMPLETO E CORRIGIDO)
-// Segurança real fica nas policies (RLS) do Supabase: rode o supabase.sql.
+// STUDY ORDER — APP.JS (BLINDADO)
+// A segurança real fica no banco (RLS, triggers e RPCs admin_*).
+// O front-end só valida por conveniência: nunca confie nele.
 // ============================================================
 'use strict';
+
 (() => {
   // ---------- Cliente Supabase ----------
+  const jwtRole = (key) => {
+    try {
+      const p = String(key).split('.');
+      if (p.length !== 3) return null;
+      return JSON.parse(atob(p[1].replace(/-/g, '+').replace(/_/g, '/'))).role || null;
+    } catch { return null; }
+  };
   let sb = null;
+  let bootError = '';
+  let STORAGE_PREFIX = '';
   try {
-    sb = window.supabase.createClient(window.SUPABASE_URL, window.SUPABASE_ANON_KEY, {
+    const url = String(window.SUPABASE_URL || '');
+    const key = String(window.SUPABASE_ANON_KEY || '');
+    if (!url.startsWith('https://')) throw new Error('SUPABASE_URL inválida (use https).');
+    if (jwtRole(key) === 'service_role') {
+      bootError = 'Chave service_role detectada no config.js. Remova-a e rotacione as chaves imediatamente.';
+      throw new Error(bootError);
+    }
+    STORAGE_PREFIX = `${url.replace(/\/$/, '')}/storage/v1/object/public/imagens/`;
+    sb = window.supabase.createClient(url, key, {
       auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
     });
   } catch (err) {
     console.error('Erro ao inicializar Supabase Client:', err);
+    sb = null;
   }
 
   // ---------- Estado ----------
@@ -19,27 +39,45 @@
     user: null, profile: null, authMode: 'login', initialized: false,
     subjects: [], subjectId: null, groups: [], myGroups: new Set(), groupId: null,
     dmUserId: null, following: new Set(), postFileUrl: null, groupFile: null,
-    feedPage: 0
+    feedPage: 0, myPosts: []
   };
   const PAGE_SIZE = 15;
   const MAX_FILE = 20 * 1024 * 1024;
+  const MAX_AVATAR = 5 * 1024 * 1024;
+  const MAX_NOTES = 50000;
+  const ALLOW_EXTERNAL_IMAGES = false; // true = renderiza imagens de qualquer https (permite rastreamento de IP)
   const IMG_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif'];
+  const AVATAR_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
   const VID_TYPES = ['video/mp4', 'video/webm'];
   const DOC_TYPES = ['application/pdf', 'text/plain', 'application/msword',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
+  const EXT = {
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif',
+    'video/mp4': 'mp4', 'video/webm': 'webm', 'application/pdf': 'pdf', 'text/plain': 'txt',
+    'application/msword': 'doc',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx'
+  };
+  const UPLOAD_FOLDERS = ['avatars', 'posts', 'groups', 'subjects'];
   const TITLES = {
     feedView: '💬 Feed & Posts', dashboard: '📚 Meus Estudos', allTasksView: '📅 Provas & Tarefas',
     groupsView: '👥 Grupos & Comunidades', messagesView: '💬 Mensagens (DMs)',
     notificationsView: '🔔 Notificações', profileView: '👤 Meu Perfil', proView: '⭐ Plano PRO',
     adminView: '🛡️ Painel Admin'
   };
+  const NOTIF_TEXT = {
+    like: 'curtiu a tua publicação.', comment: 'comentou na tua publicação.',
+    follow: 'começou a seguir-te.', contact_request: 'enviou-te um convite de contacto.'
+  };
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  const POST_SELECT = '*, profiles:user_id(id, username), post_comments(count)';
+  const USERNAME_RE = /^[a-z0-9._]{3,30}$/;
+  const POST_SELECT = 'id,user_id,content,media_url,media_type,created_at,post_comments(count)';
   const postCache = new Map();
-  const nameCache = new Map();
+  const profileCache = new Map();
   let feedToken = 0;
   let toastTimer = null;
   let searchTimer = null;
+
+  class UserError extends Error {}
 
   // ---------- Utilitários ----------
   const $ = (id) => document.getElementById(id);
@@ -53,6 +91,12 @@
       return (x.protocol === 'http:' || x.protocol === 'https:') ? x.href : '';
     } catch { return ''; }
   };
+  // mídia: somente https e, por padrão, somente do próprio Storage
+  const mediaUrl = (u) => {
+    const x = safeUrl(u);
+    if (!x || !x.startsWith('https://')) return '';
+    return (ALLOW_EXTERNAL_IMAGES || x.startsWith(STORAGE_PREFIX)) ? x : '';
+  };
   const localDate = (d = new Date()) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   const isValidDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s + 'T00:00:00'));
   const fmtDate = (iso) => new Date(iso).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
@@ -64,9 +108,26 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => t.classList.remove('show'), 3500);
   }
+  // mensagens de erro genéricas: nunca exibe detalhes internos do banco
+  function errMsg(error) {
+    const code = error?.code || '';
+    const msg = String(error?.message || '');
+    if (code === '54000' || /Muitas requisi/i.test(msg)) return 'Muitas ações em pouco tempo. Aguarde um instante.';
+    if (code === '42501' || /row-level security|permission denied|forbidden/i.test(msg)) return 'Sem permissão para esta ação.';
+    if (code === '23505') return 'Registro duplicado.';
+    if (code === '23514') return 'Dados inválidos (tamanho ou formato).';
+    if (code === '23503') return 'Item relacionado não encontrado.';
+    return 'Não foi possível concluir a ação.';
+  }
+  function fail(prefix, error) { console.warn(prefix, error); toast(`${prefix} ${errMsg(error)}`); }
+  const lastRun = {};
+  function tooFast(key, ms = 800) {
+    const n = Date.now();
+    if (lastRun[key] && n - lastRun[key] < ms) return true;
+    lastRun[key] = n; return false;
+  }
   function openModal(html) { $('modalBody').innerHTML = html; $('modal').classList.remove('hidden'); }
   function closeModal() { $('modal').classList.add('hidden'); $('modalBody').innerHTML = ''; }
-
   function linkify(text) {
     if (!text) return '';
     return esc(text).replace(/https?:\/\/[^\s<]+/gi, (raw) => {
@@ -79,19 +140,18 @@
     });
   }
 
-  async function usernameOf(id) {
-    if (nameCache.has(id)) return nameCache.get(id);
-    const { data } = await sb.from('profiles').select('username').eq('id', id).maybeSingle();
-    const name = data?.username || 'utilizador';
-    nameCache.set(id, name);
-    return name;
+  // ---------- Perfis públicos (view public_profiles: sem lat/lng, idade, cargo) ----------
+  const nameOf = (id) => profileCache.get(id)?.username || 'utilizador';
+  async function hydrate(ids) {
+    const need = [...new Set((ids || []).filter((i) => UUID_RE.test(i || '') && !profileCache.has(i)))];
+    for (let i = 0; i < need.length; i += 100) {
+      const chunk = need.slice(i, i + 100);
+      const { data } = await sb.from('public_profiles').select('id,username,avatar_url,bio,is_pro').in('id', chunk);
+      (data || []).forEach((p) => profileCache.set(p.id, p));
+      chunk.forEach((id) => { if (!profileCache.has(id)) profileCache.set(id, { id, username: 'utilizador' }); });
+    }
   }
-
-  async function notify(userId, type, content) {
-    if (!userId || userId === me()) return;
-    const { error } = await sb.from('notifications').insert([{ user_id: userId, actor_id: me(), type, content }]);
-    if (error) console.warn('Notificação não enviada:', error.message);
-  }
+  async function usernameOf(id) { await hydrate([id]); return nameOf(id); }
 
   // ---------- Canais realtime (sempre limpos antes de recriar) ----------
   const chans = {};
@@ -99,13 +159,41 @@
   function setChan(key, channel) { dropChan(key); chans[key] = channel; }
   function dropAllChans() { Object.keys(chans).forEach(dropChan); }
 
-  // ---------- Upload ----------
-  async function uploadFile(file, folder, allowed) {
-    if (!allowed.includes(file.type)) throw new Error('Tipo de ficheiro não permitido.');
-    if (file.size > MAX_FILE) throw new Error('Ficheiro acima de 20 MB.');
-    const ext = ((file.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 5)) || 'bin';
-    const path = `${me()}/${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-    const { error } = await sb.storage.from('imagens').upload(path, file, { contentType: file.type, upsert: false });
+  // ---------- Upload (valida tipo declarado + assinatura real do arquivo) ----------
+  async function sniffMime(file) {
+    const b = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    const at = (o, s) => [...s].every((c, i) => b[o + i] === c.charCodeAt(0));
+    const is = (...a) => a.every((v, i) => b[i] === v);
+    if (is(0xFF, 0xD8, 0xFF)) return 'image/jpeg';
+    if (is(0x89, 0x50, 0x4E, 0x47)) return 'image/png';
+    if (at(0, 'GIF8')) return 'image/gif';
+    if (at(0, 'RIFF') && at(8, 'WEBP')) return 'image/webp';
+    if (at(4, 'ftyp')) return (at(8, 'avif') || at(8, 'avis')) ? 'image/avif' : 'video/mp4';
+    if (is(0x1A, 0x45, 0xDF, 0xA3)) return 'video/webm';
+    if (at(0, '%PDF')) return 'application/pdf';
+    if (is(0x50, 0x4B, 0x03, 0x04)) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    if (is(0xD0, 0xCF, 0x11, 0xE0)) return 'application/msword';
+    return null;
+  }
+  async function validateFile(file, allowed, maxSize = MAX_FILE) {
+    if (!file || !allowed.includes(file.type)) throw new UserError('Tipo de ficheiro não permitido.');
+    if (file.size <= 0) throw new UserError('Ficheiro vazio.');
+    if (file.size > maxSize) throw new UserError(`Ficheiro acima de ${Math.round(maxSize / 1048576)} MB.`);
+    if (file.type === 'text/plain') {
+      const head = new Uint8Array(await file.slice(0, 1024).arrayBuffer());
+      if (head.includes(0)) throw new UserError('O ficheiro de texto é inválido.');
+    } else if ((await sniffMime(file)) !== file.type) {
+      throw new UserError('O conteúdo do ficheiro não corresponde ao tipo informado.');
+    }
+  }
+  const uploadErr = (err) => (err instanceof UserError ? err.message : errMsg(err));
+  async function uploadFile(file, folder, allowed, maxSize = MAX_FILE) {
+    if (!UPLOAD_FOLDERS.includes(folder)) throw new UserError('Pasta inválida.');
+    await validateFile(file, allowed, maxSize);
+    const path = `${me()}/${folder}/${crypto.randomUUID()}.${EXT[file.type]}`;
+    const { error } = await sb.storage.from('imagens').upload(path, file, {
+      contentType: file.type, upsert: false, cacheControl: '3600'
+    });
     if (error) throw error;
     return sb.storage.from('imagens').getPublicUrl(path).data.publicUrl;
   }
@@ -113,6 +201,12 @@
   // ============================================================
   // AUTENTICAÇÃO
   // ============================================================
+  const authFails = [];
+  function authLocked() {
+    const now = Date.now();
+    while (authFails.length && now - authFails[0] > 60000) authFails.shift();
+    return authFails.length >= 5;
+  }
   function setupAuth() {
     document.querySelectorAll('.auth-tab').forEach((tab) => tab.addEventListener('click', () => {
       document.querySelectorAll('.auth-tab').forEach((t) => t.classList.remove('active'));
@@ -127,58 +221,70 @@
     }));
     $('authForm').addEventListener('submit', (e) => { e.preventDefault(); submitAuth(); });
   }
-
   async function submitAuth() {
     const msg = $('authMsg'), btn = $('authSubmit');
     const email = $('email').value.trim();
-    const password = $('password').value; // sem trim: espaços podem fazer parte da senha
-    const username = $('usernameInput').value.trim().replace(/^@/, '');
+    const password = $('password').value;
+    const username = $('usernameInput').value.trim().replace(/^@/, '').toLowerCase();
     msg.className = 'form-msg';
     if (!email || !password) { msg.textContent = 'Preencha o e-mail e a senha.'; return; }
-    if (!sb) { msg.textContent = 'Erro de inicialização do cliente Supabase.'; return; }
+    if (!sb) { msg.textContent = bootError || 'Erro de inicialização do cliente Supabase.'; return; }
+    if (authLocked()) { msg.textContent = 'Muitas tentativas. Aguarde 1 minuto e tente de novo.'; return; }
     const signup = state.authMode === 'signup';
-    if (signup && !/^[a-zA-Z0-9._]{3,30}$/.test(username)) {
+    if (signup && !USERNAME_RE.test(username)) {
       msg.textContent = 'Utilizador: 3 a 30 caracteres (letras, números, ponto ou _).'; return;
     }
+    if (signup && password.length < 10) { msg.textContent = 'Use uma senha com pelo menos 10 caracteres.'; return; }
     btn.disabled = true; msg.textContent = 'A processar...';
     try {
       if (signup) {
-        const { data, error } = await sb.auth.signUp({ email, password, options: { data: { username } } });
+        const { data, error } = await sb.auth.signUp({
+          email, password,
+          options: { data: { username }, emailRedirectTo: location.origin + location.pathname }
+        });
         if (error) throw error;
         if (data.session) { await enterApp(data.session.user); }
-        else { msg.className = 'form-msg ok'; msg.textContent = 'Conta criada! Confirme o seu e-mail e depois faça login.'; }
+        else { msg.className = 'form-msg ok'; msg.textContent = 'Se os dados estiverem corretos, enviamos um e-mail de confirmação. Confirme e faça login.'; }
       } else {
         const { data, error } = await sb.auth.signInWithPassword({ email, password });
         if (error) throw error;
         await enterApp(data.user);
       }
     } catch (err) {
-      console.error('Erro na autenticação:', err);
-      msg.textContent = 'Erro: ' + (err.message || 'Falha na autenticação.');
+      authFails.push(Date.now());
+      console.warn('Falha na autenticação:', err?.code || err?.status);
+      if (err?.status === 429 || err?.code === 'over_request_rate_limit') msg.textContent = 'Muitas tentativas. Aguarde um pouco.';
+      else if (err?.code === 'weak_password') msg.textContent = 'Senha fraca ou já vazada. Escolha outra com 10+ caracteres.';
+      else msg.textContent = signup
+        ? 'Não foi possível criar a conta. Verifique os dados e tente novamente.'
+        : 'E-mail ou senha incorretos (ou e-mail ainda não confirmado).';
     } finally { btn.disabled = false; }
   }
-
   async function checkUser() {
     try {
       const { data: { session }, error } = await sb.auth.getSession();
       if (error) throw error;
       if (session?.user) await enterApp(session.user); else showAuth();
     } catch (err) {
-      console.error('Erro ao verificar sessão:', err);
+      console.warn('Erro ao verificar sessão:', err);
       showAuth();
     }
   }
-
   async function enterApp(user) {
     state.user = user;
+    await loadProfile();
+    if (state.profile?.is_banned) {
+      await sb.auth.signOut();
+      state.user = null; state.profile = null;
+      showAuth(); $('authMsg').textContent = 'Esta conta está suspensa.';
+      return;
+    }
     $('authScreen').classList.add('hidden');
     $('app').classList.remove('hidden');
     $('userEmail').textContent = user.email || '';
-    await loadProfile();
     initApp();
   }
   function showAuth() { $('authScreen').classList.remove('hidden'); $('app').classList.add('hidden'); }
-
   async function loadProfile() {
     const fallback = { id: me(), username: (state.user.email || 'utilizador').split('@')[0], role: 'user', is_pro: false };
     try {
@@ -188,10 +294,10 @@
       console.warn('Erro ao carregar perfil:', err);
       state.profile = fallback;
     }
-    nameCache.set(me(), state.profile.username);
+    profileCache.set(me(), { id: me(), username: state.profile.username, avatar_url: state.profile.avatar_url, bio: state.profile.bio, is_pro: state.profile.is_pro });
+    // só conveniência visual: o servidor valida o admin em toda RPC/policy
     $('adminNavBtn').classList.toggle('hidden', state.profile.role !== 'admin');
   }
-
   async function logout() {
     dropAllChans();
     state.user = null;
@@ -211,10 +317,9 @@
     $('sidebar').classList.remove('open');
   }
   function navigate(target) {
-    dropChan('group'); dropChan('dm'); dropChan('subject'); dropProfileRealtime();
+    dropChan('group'); dropChan('dm'); dropChan('subject');
     state.groupId = null; state.dmUserId = null; state.subjectId = null;
     setActiveNav(target); showView(target);
-    if (target in badges) setBadge(target, 0);
     $('breadcrumb').textContent = TITLES[target] || '';
     const loaders = {
       feedView: () => loadPosts(true), dashboard: loadDashboard, allTasksView: loadAllTasksView,
@@ -223,7 +328,6 @@
     };
     loaders[target]?.();
   }
-
   function setupNavigation() {
     document.querySelectorAll('.nav-link').forEach((btn) =>
       btn.addEventListener('click', () => navigate(btn.dataset.target)));
@@ -231,15 +335,9 @@
     $('mobileBtn').addEventListener('click', () => $('sidebar').classList.toggle('open'));
     $('closeModal').addEventListener('click', closeModal);
     $('modal').addEventListener('click', (e) => { if (e.target === $('modal')) closeModal(); });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') closeModal();
-      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'a' && state.profile?.role === 'admin') {
-        e.preventDefault(); navigate('adminView');
-      }
-    });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
     window.addEventListener('hashchange', gotoPostFromHash);
   }
-
   function setupTheme() {
     try { if (localStorage.getItem('so-theme') === 'light') document.body.classList.add('light'); } catch { /* ignore */ }
     $('themeBtn').addEventListener('click', () => {
@@ -247,17 +345,16 @@
       try { localStorage.setItem('so-theme', light ? 'light' : 'dark'); } catch { /* ignore */ }
     });
   }
-
   async function gotoPostFromHash() {
     const m = location.hash.match(/^#post-(.+)$/);
     if (!m || !UUID_RE.test(m[1]) || !state.user) return;
     const id = m[1];
-    dropChan('group'); dropChan('dm'); dropChan('subject'); dropProfileRealtime();
+    dropChan('group'); dropChan('dm'); dropChan('subject');
     setActiveNav('feedView'); showView('feedView'); $('breadcrumb').textContent = TITLES.feedView;
     await loadPosts(true);
     if (!$('post-' + id)) {
       const { data } = await sb.from('posts').select(POST_SELECT).eq('id', id).maybeSingle();
-      if (data) $('postsList').prepend(buildPostCard(data));
+      if (data) { await hydrate([data.user_id]); $('postsList').prepend(buildPostCard(data)); }
     }
     const card = $('post-' + id);
     if (card) {
@@ -290,38 +387,36 @@
     const f = state.following.has(userId);
     return `<button class="follow-btn ${f ? 'following' : ''}" data-act="follow-toggle" data-id="${esc(userId)}">${f ? 'A seguir' : 'Seguir'}</button>`;
   }
-
   function buildPostCard(post) {
-    postCache.set(post.id, { content: post.content || '', media_url: post.media_url || '', user_id: post.user_id });
+    const media = mediaUrl(post.media_url || '');
+    postCache.set(post.id, { content: post.content || '', media_url: media, user_id: post.user_id });
     const card = document.createElement('div');
     card.className = 'panel post'; card.id = 'post-' + post.id;
     const mine = post.user_id === me();
     const count = post.post_comments?.[0]?.count ?? 0;
-    const media = safeUrl(post.media_url || '');
     card.innerHTML = `
       <div class="post-head">
         <div style="display:flex;align-items:center;min-width:0">
-          <span class="post-author" data-act="open-profile" data-id="${esc(post.user_id)}">@${esc(post.profiles?.username || 'utilizador')}</span>
+          <span class="post-author" data-act="open-profile" data-id="${esc(post.user_id)}">@${esc(nameOf(post.user_id))}</span>
           ${mine ? '' : followBtn(post.user_id)}
         </div>
         <span class="post-date">📅 ${esc(fmtDate(post.created_at))}</span>
       </div>
       <div class="post-body">${linkify(post.content)}</div>
-      ${media ? `<div class="post-media"><a href="${esc(media)}" target="_blank" rel="noopener noreferrer"><img src="${esc(media)}" alt="Imagem da publicação" loading="lazy" decoding="async"></a></div>` : ''}
+      ${media ? `<div class="post-media"><a href="${esc(media)}" target="_blank" rel="noopener noreferrer"><img src="${esc(media)}" alt="Imagem da publicação" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a></div>` : ''}
       <div class="post-actions">
-        <button class="ghost-btn" data-act="toggle-comments" data-post="${post.id}">💬 <b id="comment-count-${post.id}">${count}</b> Comentários</button>
-        <button class="ghost-btn" data-act="share" data-post="${post.id}">🔗 Compartilhar</button>
+        <button class="ghost-btn" data-act="toggle-comments" data-post="${esc(post.id)}">💬 <b id="comment-count-${esc(post.id)}">${count}</b> Comentários</button>
+        <button class="ghost-btn" data-act="share" data-post="${esc(post.id)}">🔗 Compartilhar</button>
       </div>
-      <div id="comments-section-${post.id}" class="comments hidden">
-        <div id="comments-list-${post.id}" class="comments-list"><small class="muted-s">A carregar comentários...</small></div>
+      <div id="comments-section-${esc(post.id)}" class="comments hidden">
+        <div id="comments-list-${esc(post.id)}" class="comments-list"><small class="muted-s">A carregar comentários...</small></div>
         <div class="comment-form">
-          <input type="text" class="field comment-input" id="comment-input-${post.id}" data-post="${post.id}" maxlength="1000" placeholder="Escreva um comentário...">
-          <button class="primary" style="padding:6px 14px;font-size:12px" data-act="submit-comment" data-post="${post.id}">Comentar</button>
+          <input type="text" class="field comment-input" id="comment-input-${esc(post.id)}" data-post="${esc(post.id)}" maxlength="1000" placeholder="Escreva um comentário...">
+          <button class="primary" style="padding:6px 14px;font-size:12px" data-act="submit-comment" data-post="${esc(post.id)}">Comentar</button>
         </div>
       </div>`;
     return card;
   }
-
   async function loadPosts(reset = false) {
     const list = $('postsList'); if (!list) return;
     const token = ++feedToken;
@@ -329,86 +424,85 @@
     const from = state.feedPage * PAGE_SIZE;
     const { data: posts, error } = await sb.from('posts').select(POST_SELECT)
       .order('created_at', { ascending: false }).range(from, from + PAGE_SIZE - 1);
-    if (token !== feedToken) return; // chegou uma chamada mais nova
+    if (token !== feedToken) return;
     if (error) { if (reset) list.innerHTML = '<p class="empty">Erro ao carregar o feed.</p>'; return; }
+    await hydrate(posts.map((p) => p.user_id));
+    if (token !== feedToken) return;
     if (reset && posts.length === 0) list.innerHTML = '<p class="empty">Nenhuma publicação ainda.</p>';
     posts.forEach((p) => { if (!$('post-' + p.id)) list.appendChild(buildPostCard(p)); });
     state.feedPage++;
     $('loadMorePostsBtn').classList.toggle('hidden', posts.length < PAGE_SIZE);
   }
-
   async function onNewPost(p) {
-    if ($('post-' + p.id)) return;
+    if (!UUID_RE.test(p?.id || '') || $('post-' + p.id)) return;
     const { data } = await sb.from('posts').select(POST_SELECT).eq('id', p.id).maybeSingle();
     if (!data || $('post-' + p.id)) return;
+    await hydrate([data.user_id]);
     $('postsList').querySelector('.empty')?.remove();
     $('postsList').prepend(buildPostCard(data));
   }
-
   async function createPost() {
+    if (tooFast('post', 1500)) return;
     const btn = $('createPostBtn');
-    const content = $('postContentInput').value.trim();
+    const content = $('postContentInput').value.trim().slice(0, 2000);
     const typedUrl = $('postMediaInput').value.trim();
-    let mediaUrl = state.postFileUrl || null;
-    if (!mediaUrl && typedUrl) {
-      mediaUrl = safeUrl(typedUrl);
-      if (!mediaUrl) { toast('A URL da imagem deve começar com http:// ou https://'); return; }
+    let media = state.postFileUrl || null;
+    if (!media && typedUrl) {
+      media = mediaUrl(typedUrl);
+      if (!media) { toast('Use o botão “Enviar Imagem”. Links externos não são aceitos.'); return; }
     }
-    if (!content && !mediaUrl) return;
+    if (!content && !media) return;
     btn.disabled = true;
     const { data, error } = await sb.from('posts')
-      .insert([{ user_id: me(), content, media_url: mediaUrl, media_type: mediaUrl ? 'image' : null }])
+      .insert([{ user_id: me(), content, media_url: media, media_type: media ? 'image' : null }])
       .select(POST_SELECT).single();
     btn.disabled = false;
-    if (error) { toast('Erro ao publicar: ' + error.message); return; }
+    if (error) { fail('Erro ao publicar:', error); return; }
     $('postContentInput').value = ''; $('postMediaInput').value = '';
     $('postFileInput').value = ''; state.postFileUrl = null;
     if (!$('post-' + data.id)) {
+      await hydrate([data.user_id]);
       $('postsList').querySelector('.empty')?.remove();
       $('postsList').prepend(buildPostCard(data));
     }
   }
-
   async function toggleComments(postId) {
+    if (!UUID_RE.test(postId)) return;
     const sec = $('comments-section-' + postId); if (!sec) return;
     const nowHidden = sec.classList.toggle('hidden');
     if (!nowHidden) loadComments(postId);
   }
-
   async function loadComments(postId) {
     const box = $('comments-list-' + postId); if (!box) return;
     const { data: comments, error } = await sb.from('post_comments')
-      .select('id,user_id,content,profiles:user_id(username)')
+      .select('id,user_id,content')
       .eq('post_id', postId).order('created_at', { ascending: true }).limit(100);
     if (error) { box.innerHTML = '<small class="muted-s">Erro ao carregar comentários.</small>'; return; }
-    comments.forEach((c) => commentPost.set(c.id, postId));
-    if (comments.length < 100) setCommentCount(postId, comments.length);
     if (!comments.length) { box.innerHTML = '<small class="muted-s">Nenhum comentário ainda. Seja o primeiro!</small>'; return; }
+    await hydrate(comments.map((c) => c.user_id));
     box.innerHTML = comments.map((c) => `
       <div class="comment">
-        <div style="flex:1"><b class="accent">@${esc(c.profiles?.username || 'utilizador')}</b>: <span>${linkify(c.content)}</span></div>
-        ${c.user_id === me() ? `<button class="x-btn" style="font-size:11px" data-act="delete-comment" data-id="${c.id}" data-post="${postId}" aria-label="Excluir comentário">✕</button>` : ''}
+        <div style="flex:1"><b class="accent">@${esc(nameOf(c.user_id))}</b>: <span>${linkify(c.content)}</span></div>
+        ${c.user_id === me() ? `<button class="x-btn" style="font-size:11px" data-act="delete-comment" data-id="${esc(c.id)}" data-post="${esc(postId)}" aria-label="Excluir comentário">✕</button>` : ''}
       </div>`).join('');
   }
-
   async function submitComment(postId) {
+    if (!UUID_RE.test(postId) || tooFast('comment', 1000)) return;
     const input = $('comment-input-' + postId);
-    const content = input?.value.trim(); if (!content) return;
+    const content = input?.value.trim().slice(0, 1000); if (!content) return;
     input.value = '';
-    const { data, error } = await sb.from('post_comments')
-      .insert([{ post_id: postId, user_id: me(), content }]).select('id,post_id').single();
-    if (error) { toast('Erro ao enviar comentário: ' + error.message); input.value = content; return; }
-    const owner = postCache.get(postId)?.user_id;
-    if (owner) notify(owner, 'comment', 'comentou na tua publicação.');
-    countComment(data);   // idempotente: se o evento realtime chegou primeiro, não conta duas vezes
+    const { error } = await sb.from('post_comments').insert([{ post_id: postId, user_id: me(), content }]);
+    if (error) { fail('Erro ao enviar comentário:', error); input.value = content; return; }
+    const counter = $('comment-count-' + postId);
+    if (counter) counter.textContent = String((parseInt(counter.textContent, 10) || 0) + 1);
     loadComments(postId);
   }
-
   async function deleteComment(commentId, postId) {
-    if (!confirm('Deseja excluir este comentário?')) return;
+    if (!UUID_RE.test(commentId) || !confirm('Deseja excluir este comentário?')) return;
     const { error } = await sb.from('post_comments').delete().eq('id', commentId).eq('user_id', me());
-    if (error) { toast('Erro: ' + error.message); return; }
-    uncountComment(commentId);
+    if (error) { fail('Erro:', error); return; }
+    const counter = $('comment-count-' + postId);
+    if (counter) counter.textContent = String(Math.max(0, (parseInt(counter.textContent, 10) || 1) - 1));
     loadComments(postId);
   }
 
@@ -417,25 +511,24 @@
     const { data } = await sb.from('followers').select('following_id').eq('follower_id', me());
     state.following = new Set((data || []).map((f) => f.following_id));
   }
-
   async function toggleFollow(targetId) {
-    if (!UUID_RE.test(targetId) || targetId === me()) return;
+    if (!UUID_RE.test(targetId) || targetId === me() || tooFast('follow', 600)) return;
     if (state.following.has(targetId)) {
       const { error } = await sb.from('followers').delete().eq('follower_id', me()).eq('following_id', targetId);
-      if (error) { toast('Erro: ' + error.message); return; }
+      if (error) { fail('Erro:', error); return; }
       state.following.delete(targetId); toast('Deixou de seguir este utilizador.');
     } else {
       const { error } = await sb.from('followers').insert([{ follower_id: me(), following_id: targetId }]);
-      if (error) { toast('Erro ao seguir utilizador: ' + error.message); return; }
+      if (error) { fail('Erro ao seguir utilizador:', error); return; }
       state.following.add(targetId);
-      notify(targetId, 'follow', 'começou a seguir-te.');
       toast('Agora está a seguir este utilizador!');
     }
     const f = state.following.has(targetId);
-    document.querySelectorAll(`.follow-btn[data-id="${targetId}"]`).forEach((b) => {
+    document.querySelectorAll('.follow-btn').forEach((b) => {
+      if (b.dataset.id !== targetId) return;
       b.textContent = f ? 'A seguir' : 'Seguir'; b.classList.toggle('following', f);
     });
-    document.querySelector(`.suggest-row[data-id="${targetId}"]`)?.remove();
+    document.querySelectorAll('.suggest-row').forEach((r) => { if (r.dataset.id === targetId) r.remove(); });
     const sugBox = $('suggestedUsersList');
     if (sugBox && !sugBox.querySelector('.suggest-row')) sugBox.innerHTML = '<p class="muted-s">Não há novas sugestões no momento. Já segue todos os utilizadores!</p>';
     if (isVisible('profileView')) loadFollowCounts();
@@ -454,17 +547,13 @@
     $('statFollowersCount').textContent = c.followers;
     $('statFollowingCount').textContent = c.following;
   }
-
-  // ---------- Avatar ----------
   function avatarHtml(p, size = '') {
-    const url = safeUrl(p?.avatar_url || '');
+    const url = mediaUrl(p?.avatar_url || '');
     const name = p?.username || 'utilizador';
     return url
-      ? `<img class="avatar-img ${size}" src="${esc(url)}" alt="Foto de @${esc(name)}" loading="lazy" decoding="async">`
-      : `<div class="avatar ${size}">${esc(name.charAt(0).toUpperCase())}</div>`;
+      ? `<img class="avatar-img ${esc(size)}" src="${esc(url)}" alt="Foto de @${esc(name)}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`
+      : `<div class="avatar ${esc(size)}">${esc(name.charAt(0).toUpperCase())}</div>`;
   }
-
-  // ---------- Perfil estilo Instagram ----------
   function renderProfileHeader() {
     const p = state.profile || {};
     $('profileAvatar').innerHTML = avatarHtml(p, 'xl');
@@ -473,107 +562,22 @@
     $('profileBioDisplay').innerHTML = bio ? linkify(bio) : '<span class="muted-s">Adicione uma biografia em “Editar perfil”.</span>';
     $('profileEmailDisplay').textContent = state.user.email || '';
   }
-
   function loadProfileView() {
     renderProfileHeader();
     loadFollowCounts();
     loadMyPosts();
     loadSuggestions();
-    setupProfileRealtime();
   }
-
-  let myPostsToken = 0;
-
-  function setPostsCount(n) {
-    state.myPostsTotal = Math.max(0, n);
-    const el = $('statPostsCount'); if (el) el.textContent = String(state.myPostsTotal);
-  }
-
   async function loadMyPosts() {
     const grid = $('profilePostsGrid');
-    const token = ++myPostsToken;
     const { data, error, count } = await sb.from('posts')
       .select('id,content,media_url,created_at', { count: 'exact' })
       .eq('user_id', me()).order('created_at', { ascending: false }).limit(200);
-    if (token !== myPostsToken) return; // chegou uma chamada mais nova
     if (error) { grid.innerHTML = '<p class="empty ig-empty">Erro ao carregar as publicações.</p>'; return; }
     state.myPosts = data || [];
-    setPostsCount(count ?? state.myPosts.length);
+    $('statPostsCount').textContent = count ?? state.myPosts.length;
     renderMyPostsGrid();
   }
-
-  // ---------- Realtime do perfil (WebSocket do Supabase) ----------
-  let profileSyncTimer = null;
-
-  // Aplica o evento direto na lista local: a grade muda na hora, sem ir ao banco.
-  // Retorna true só se algo realmente mudou (evita reagir a eventos repetidos ou de outros usuários).
-  function applyMyPostChange(payload) {
-    const posts = state.myPosts || [];
-    const type = payload.eventType;
-    if (type === 'DELETE') {
-      const id = payload.old?.id;
-      if (!id || !posts.some((p) => p.id === id)) return false;
-      state.myPosts = posts.filter((p) => p.id !== id);
-      postCache.delete(id);
-      $('post-' + id)?.remove();
-      setPostsCount((state.myPostsTotal ?? posts.length) - 1);
-      return true;
-    }
-    const row = payload.new;
-    if (!row?.id || row.user_id !== me()) return false;
-    const item = { id: row.id, content: row.content, media_url: row.media_url, created_at: row.created_at };
-    if (type === 'INSERT') {
-      if (posts.some((p) => p.id === row.id)) return false;
-      state.myPosts = [item, ...posts].sort((x, y) => new Date(y.created_at) - new Date(x.created_at));
-      setPostsCount((state.myPostsTotal ?? posts.length) + 1);
-      return true;
-    }
-    if (type === 'UPDATE') {
-      state.myPosts = posts.map((p) => (p.id === row.id ? item : p));
-      return true;
-    }
-    return false;
-  }
-
-  function onMyPostsChange(payload) {
-    if (!applyMyPostChange(payload)) return;
-    renderMyPostsGrid();                    // 1) interface atualizada instantaneamente
-    clearTimeout(profileSyncTimer);         // 2) reconcilia com o banco (posts + seguidores + seguindo)
-    profileSyncTimer = setTimeout(syncProfileStats, 300);
-  }
-
-  // Busca posts e contadores juntos, para tudo ficar coerente.
-  function syncProfileStats() {
-    if (!state.user || !isVisible('profileView')) return;
-    loadMyPosts();
-    loadFollowCounts();
-  }
-
-  function dropProfileRealtime() {
-    clearTimeout(profileSyncTimer);
-    dropChan('profile');
-  }
-
-  function setupProfileRealtime() {
-    const uid = me();
-    let joinedBefore = false;
-    // setChan remove o canal anterior (removeChannel) antes de guardar o novo: sem duplicar ouvintes.
-    setChan('profile', sb.channel('profile-' + uid)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'posts', filter: `user_id=eq.${uid}` }, onMyPostsChange)
-      // O Supabase não filtra eventos DELETE: este ouvinte recebe todos e o applyMyPostChange ignora os que não são seus.
-      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'posts' }, onMyPostsChange)
-      .subscribe((status) => {
-        if (status === 'SUBSCRIBED') {
-          if (joinedBefore) { syncProfileStats(); scheduleFollowSync(); } // reconectou: recupera o que perdeu
-          joinedBefore = true;
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          console.warn('Realtime do perfil:', status);
-        }
-      }));
-  }
-
-  // Card de texto da grade (posts sem imagem e fallback de imagem quebrada).
-  // Todo conteúdo digitado pelo usuário passa por esc() (escape de HTML).
   function gridTextCard(p, imageFailed = false) {
     const text = (p.content || '').trim();
     const body = text
@@ -581,7 +585,6 @@
       : `<p class="ig-text-body ig-text-empty">${imageFailed ? 'Imagem indisponível' : 'Publicação sem texto'}</p>`;
     return `<div class="ig-text"><span class="ig-text-icon" aria-hidden="true">${imageFailed ? '🖼' : '💬'}</span>${body}</div>`;
   }
-
   function renderMyPostsGrid() {
     const grid = $('profilePostsGrid');
     const posts = state.myPosts || [];
@@ -590,21 +593,19 @@
       return;
     }
     grid.innerHTML = posts.map((p) => {
-      const media = safeUrl(p.media_url || '');
+      const media = mediaUrl(p.media_url || '');
       const face = media
-        ? `<img class="ig-img" src="${esc(media)}" alt="" loading="lazy" decoding="async">`
+        ? `<img class="ig-img" src="${esc(media)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">`
         : gridTextCard(p);
       const caption = (p.content || '').trim();
-      return `<div class="ig-tile${media ? '' : ' text'}" data-act="view-my-post" data-id="${p.id}" tabindex="0">
+      return `<div class="ig-tile${media ? '' : ' text'}" data-act="view-my-post" data-id="${esc(p.id)}" tabindex="0">
         <div class="ig-face">${face}</div>
         <div class="ig-overlay">
           ${caption ? `<p class="ig-caption">${esc(caption)}</p>` : ''}
-          <button type="button" class="ig-del" data-act="delete-my-post" data-id="${p.id}" aria-label="Excluir publicação">🗑 Excluir</button>
+          <button type="button" class="ig-del" data-act="delete-my-post" data-id="${esc(p.id)}" aria-label="Excluir publicação">🗑 Excluir</button>
         </div>
       </div>`;
     }).join('');
-
-    // Se a imagem falhar, troca automaticamente pelo card de texto (equivale ao onerror).
     grid.querySelectorAll('img.ig-img').forEach((img) => {
       const fallback = () => {
         const tile = img.closest('.ig-tile'); if (!tile) return;
@@ -613,33 +614,30 @@
         tile.querySelector('.ig-face').innerHTML = gridTextCard(post, true);
       };
       img.addEventListener('error', fallback, { once: true });
-      if (img.complete && img.naturalWidth === 0) fallback(); // já tinha falhado antes do listener
+      if (img.complete && img.naturalWidth === 0) fallback();
     });
   }
-
   function openMyPost(id) {
     const p = (state.myPosts || []).find((x) => x.id === id); if (!p) return;
-    const media = safeUrl(p.media_url || '');
+    const media = mediaUrl(p.media_url || '');
     openModal(`<div class="profile-modal" style="text-align:left">
-      ${media ? `<img class="post-modal-img" src="${esc(media)}" alt="Publicação" decoding="async">` : ''}
+      ${media ? `<img class="post-modal-img" src="${esc(media)}" alt="Publicação" decoding="async" referrerpolicy="no-referrer">` : ''}
       ${p.content ? `<div class="post-body">${linkify(p.content)}</div>` : ''}
       <small class="muted-s">📅 ${esc(fmtDate(p.created_at))}</small>
-      <button class="btn-sm btn-red big" data-act="delete-my-post" data-id="${p.id}">🗑 Excluir publicação</button></div>`);
+      <button class="btn-sm btn-red big" data-act="delete-my-post" data-id="${esc(p.id)}">🗑 Excluir publicação</button></div>`);
   }
-
   async function deleteMyPost(id) {
-    if (!confirm('Excluir esta publicação? Essa ação não pode ser desfeita.')) return;
+    if (!UUID_RE.test(id) || !confirm('Excluir esta publicação? Essa ação não pode ser desfeita.')) return;
     const { data, error } = await sb.from('posts').delete().eq('id', id).eq('user_id', me()).select('id');
-    if (error || !data?.length) { toast('Erro ao excluir: ' + (error?.message || 'sem permissão.')); return; }
+    if (error || !data?.length) { fail('Erro ao excluir:', error || { code: '42501' }); return; }
     state.myPosts = (state.myPosts || []).filter((p) => p.id !== id);
     postCache.delete(id);
     $('post-' + id)?.remove();
-    setPostsCount((state.myPostsTotal ?? 1) - 1);
+    $('statPostsCount').textContent = String(Math.max(0, (parseInt($('statPostsCount').textContent, 10) || 1) - 1));
     renderMyPostsGrid();
     closeModal();
     toast('Publicação excluída.');
   }
-
   async function showFollowList(kind) {
     const followers = kind === 'followers';
     openModal(`<h2 class="modal-title">${followers ? 'Seguidores' : 'A seguir'}</h2>
@@ -654,18 +652,18 @@
       box.innerHTML = `<p class="muted-s">${followers ? 'Ainda ninguém te segue.' : 'Você ainda não segue ninguém.'}</p>`;
       return;
     }
-    const { data: people } = await sb.from('profiles').select('id,username,avatar_url').in('id', ids);
-    box.innerHTML = (people || []).map((u) => `
+    await hydrate(ids);
+    box.innerHTML = ids.map((id) => `
       <div class="person-row">
-        <div class="person-main">${avatarHtml(u)}<b class="link-like" data-act="open-profile" data-id="${u.id}">@${esc(u.username)}</b></div>
-        ${u.id === me() ? '' : followBtn(u.id)}
+        <div class="person-main">${avatarHtml(profileCache.get(id))}<b class="link-like" data-act="open-profile" data-id="${esc(id)}">@${esc(nameOf(id))}</b></div>
+        ${id === me() ? '' : followBtn(id)}
       </div>`).join('');
   }
 
   // ---------- Editar perfil ----------
   let pendingAvatar = null;
   let removeAvatar = false;
-
+  let avatarPreviewUrl = null;
   function openEditProfile() {
     pendingAvatar = null; removeAvatar = false;
     const p = state.profile || {};
@@ -673,7 +671,7 @@
       <div class="ep-avatar">
         <div id="epAvatarPreview">${avatarHtml(p, 'xl')}</div>
         <div class="ep-actions">
-          <label class="upload-chip">📷 Alterar foto<input id="epAvatarInput" class="hidden" type="file" accept="image/*"></label>
+          <label class="upload-chip">📷 Alterar foto<input id="epAvatarInput" class="hidden" type="file" accept="image/jpeg,image/png,image/webp"></label>
           <button type="button" class="btn-secondary" data-act="remove-avatar">Remover foto</button>
         </div>
       </div>
@@ -681,45 +679,45 @@
       <label>Biografia <small class="muted-s" id="epBioCount"></small>
         <textarea id="epBio" rows="4" maxlength="160" placeholder="Fale um pouco sobre você e seus estudos...">${esc(p.bio || '')}</textarea></label>
       <button class="primary full" id="epSaveBtn" data-act="save-profile">Salvar alterações</button>`);
-    $('epAvatarInput').addEventListener('change', (e) => {
+    $('epAvatarInput').addEventListener('change', async (e) => {
       const f = e.target.files[0]; if (!f) return;
-      if (!IMG_TYPES.includes(f.type)) { toast('Use uma imagem JPG, PNG, WEBP, GIF ou AVIF.'); e.target.value = ''; return; }
-      if (f.size > 5 * 1024 * 1024) { toast('A foto deve ter até 5 MB.'); e.target.value = ''; return; }
+      try { await validateFile(f, AVATAR_TYPES, MAX_AVATAR); }
+      catch (err) { toast(uploadErr(err)); e.target.value = ''; return; }
       pendingAvatar = f; removeAvatar = false;
-      $('epAvatarPreview').innerHTML = `<img class="avatar-img xl" src="${esc(URL.createObjectURL(f))}" alt="Pré-visualização">`;
+      if (avatarPreviewUrl) URL.revokeObjectURL(avatarPreviewUrl);
+      avatarPreviewUrl = URL.createObjectURL(f);
+      $('epAvatarPreview').innerHTML = `<img class="avatar-img xl" src="${esc(avatarPreviewUrl)}" alt="Pré-visualização">`;
     });
     const bio = $('epBio'), counter = $('epBioCount');
     const update = () => { counter.textContent = `${bio.value.length}/160`; };
     bio.addEventListener('input', update); update();
   }
-
   function clearAvatarChoice() {
     pendingAvatar = null; removeAvatar = true;
     $('epAvatarPreview').innerHTML = avatarHtml({ username: $('epUsername')?.value || state.profile?.username }, 'xl');
   }
-
   async function saveProfile() {
     const btn = $('epSaveBtn');
-    const username = $('epUsername').value.trim().replace(/^@/, '');
+    const username = $('epUsername').value.trim().replace(/^@/, '').toLowerCase();
     const bio = $('epBio').value.trim().slice(0, 160);
-    if (!/^[a-zA-Z0-9._]{3,30}$/.test(username)) {
+    if (!USERNAME_RE.test(username)) {
       toast('Utilizador: 3 a 30 caracteres (letras, números, ponto ou _).'); return;
     }
     btn.disabled = true;
     try {
       let avatar_url = state.profile?.avatar_url || null;
-      if (pendingAvatar) avatar_url = await uploadFile(pendingAvatar, 'avatars', IMG_TYPES);
+      if (pendingAvatar) avatar_url = await uploadFile(pendingAvatar, 'avatars', AVATAR_TYPES, MAX_AVATAR);
       else if (removeAvatar) avatar_url = null;
       const { data, error } = await sb.from('profiles').update({ username, bio, avatar_url })
         .eq('id', me()).select('*').single();
       if (error) throw error;
       state.profile = data;
-      nameCache.set(me(), data.username);
+      profileCache.set(me(), { id: me(), username: data.username, avatar_url: data.avatar_url, bio: data.bio, is_pro: data.is_pro });
       renderProfileHeader();
       closeModal();
       toast('Perfil atualizado!');
     } catch (err) {
-      toast(err.code === '23505' ? 'Esse nome de utilizador já está em uso.' : 'Erro ao salvar: ' + (err.message || err));
+      toast(err?.code === '23505' ? 'Esse nome de utilizador já está em uso.' : 'Erro ao salvar: ' + uploadErr(err));
     } finally {
       const b = $('epSaveBtn'); if (b) b.disabled = false;
     }
@@ -728,66 +726,85 @@
   // ---------- Sugestões para seguir ----------
   async function loadSuggestions() {
     const box = $('suggestedUsersList');
-    let q = sb.from('profiles').select('id,username,avatar_url,bio').neq('id', me())
+    let q = sb.from('public_profiles').select('id,username,avatar_url,bio').neq('id', me())
       .order('created_at', { ascending: false }).limit(20);
-    const ids = [...state.following];
+    const ids = [...state.following].filter((i) => UUID_RE.test(i)).slice(0, 100);
     if (ids.length) q = q.not('id', 'in', `(${ids.join(',')})`);
     const { data, error } = await q;
     if (error) { box.innerHTML = '<p class="muted-s">Erro ao carregar sugestões.</p>'; return; }
     if (!data.length) { box.innerHTML = '<p class="muted-s">Não há novas sugestões no momento. Já segue todos os utilizadores!</p>'; return; }
+    data.forEach((u) => profileCache.set(u.id, u));
     box.innerHTML = data.map((u) => `
-      <div class="person-row suggest-row" data-id="${u.id}">
+      <div class="person-row suggest-row" data-id="${esc(u.id)}">
         <div class="person-main">${avatarHtml(u)}
-          <div><b class="link-like" data-act="open-profile" data-id="${u.id}">@${esc(u.username)}</b>
+          <div><b class="link-like" data-act="open-profile" data-id="${esc(u.id)}">@${esc(u.username)}</b>
           <small>${esc((u.bio || '').slice(0, 60) || 'Membro da comunidade')}</small></div></div>
-        <button class="primary" style="padding:6px 14px;font-size:12px" data-act="follow-toggle" data-id="${u.id}">Seguir</button>
+        <button class="primary" style="padding:6px 14px;font-size:12px" data-act="follow-toggle" data-id="${esc(u.id)}">Seguir</button>
       </div>`).join('');
   }
-
   async function openProfile(userId) {
     if (!UUID_RE.test(userId)) return;
-    const { data: profile } = await sb.from('profiles').select('id,username,role,is_pro,bio,avatar_url').eq('id', userId).maybeSingle();
+    const { data: profile } = await sb.from('public_profiles').select('id,username,is_pro,bio,avatar_url').eq('id', userId).maybeSingle();
     if (!profile) { toast('Perfil não encontrado.'); return; }
+    profileCache.set(profile.id, profile);
     const counts = await followCounts(userId);
     const { count: postsCount } = await sb.from('posts').select('*', { count: 'exact', head: true }).eq('user_id', userId);
     let action = '';
     if (userId !== me()) {
-      const { data: req } = await sb.from('contact_requests').select('id,sender_id,status')
-        .or(`and(sender_id.eq.${me()},receiver_id.eq.${userId}),and(sender_id.eq.${userId},receiver_id.eq.${me()})`)
-        .maybeSingle();
+      const [{ data: req }, { data: blk }] = await Promise.all([
+        sb.from('contact_requests').select('id,sender_id,status')
+          .or(`and(sender_id.eq.${me()},receiver_id.eq.${userId}),and(sender_id.eq.${userId},receiver_id.eq.${me()})`)
+          .maybeSingle(),
+        sb.from('blocks').select('blocked_id').eq('blocker_id', me()).eq('blocked_id', userId).maybeSingle()
+      ]);
       const name = esc(profile.username);
-      if (!req) {
-        action = `<button class="primary" data-act="send-contact" data-id="${userId}" data-name="${name}">📩 Enviar Convite de Contato</button>`;
+      const blocked = !!blk;
+      if (blocked) {
+        action = '<p class="muted-s" style="margin:0">Você bloqueou este utilizador.</p>';
+      } else if (!req) {
+        action = `<button class="primary" data-act="send-contact" data-id="${esc(userId)}" data-name="${name}">📩 Enviar Convite de Contato</button>`;
       } else if (req.status === 'pending') {
         action = req.sender_id === me()
           ? '<button class="btn-sm btn-slate big" disabled>⏳ Convite Pendente</button>'
-          : `<div style="display:flex;gap:8px"><button class="primary" style="flex:1" data-act="respond-request" data-id="${req.id}" data-status="accepted" data-close="1">Aceitar convite</button>
-             <button class="btn-sm btn-red big" style="flex:1" data-act="respond-request" data-id="${req.id}" data-status="rejected" data-close="1">Recusar</button></div>`;
+          : `<div style="display:flex;gap:8px"><button class="primary" style="flex:1" data-act="respond-request" data-id="${esc(req.id)}" data-status="accepted" data-close="1">Aceitar convite</button>
+             <button class="btn-sm btn-red big" style="flex:1" data-act="respond-request" data-id="${esc(req.id)}" data-status="rejected" data-close="1">Recusar</button></div>`;
       } else if (req.status === 'accepted') {
-        action = `<button class="primary" data-act="open-dm-modal" data-id="${userId}" data-name="${name}">💬 Abrir Chat Privado</button>`;
+        action = `<button class="primary" data-act="open-dm-modal" data-id="${esc(userId)}" data-name="${name}">💬 Abrir Chat Privado</button>`;
       } else {
-        action = `<button class="primary" data-act="send-contact" data-id="${userId}" data-name="${name}" data-resend="${req.id}">📩 Enviar Novo Convite</button>`;
+        action = `<button class="primary" data-act="send-contact" data-id="${esc(userId)}" data-name="${name}" data-resend="${esc(req.id)}">📩 Enviar Novo Convite</button>`;
       }
+      action += `<button class="btn-sm btn-slate big" data-act="block-user" data-id="${esc(userId)}" data-blocked="${blocked ? 1 : 0}">${blocked ? '✅ Desbloquear' : '🚫 Bloquear'}</button>`;
     }
     openModal(`<div class="profile-modal">
       <div style="display:flex;justify-content:center">${avatarHtml(profile, 'lg')}</div>
       <h2>@${esc(profile.username)}</h2>
       ${profile.bio ? `<p class="ig-bio" style="margin:0">${linkify(profile.bio)}</p>` : ''}
-      <p class="muted-s" style="margin:0">Cargo: <b>${esc((profile.role || 'user').toUpperCase())}</b> | Plano: <b>${profile.is_pro ? 'PRO' : 'Grátis'}</b></p>
+      <p class="muted-s" style="margin:0">Plano: <b>${profile.is_pro ? 'PRO' : 'Grátis'}</b></p>
       <div class="counts"><div><b>${postsCount ?? 0}</b><br><small>Publicações</small></div><div><b>${counts.followers}</b><br><small>Seguidores</small></div><div><b>${counts.following}</b><br><small>A seguir</small></div></div>
       ${action}</div>`);
   }
-
+  async function toggleBlock(targetId, isBlocked) {
+    if (!UUID_RE.test(targetId) || targetId === me()) return;
+    if (!isBlocked && !confirm('Bloquear este utilizador? Ele não poderá te enviar mensagens nem convites.')) return;
+    const q = isBlocked
+      ? sb.from('blocks').delete().eq('blocker_id', me()).eq('blocked_id', targetId)
+      : sb.from('blocks').insert([{ blocker_id: me(), blocked_id: targetId }]);
+    const { error } = await q;
+    if (error) { fail('Erro:', error); return; }
+    closeModal(); toast(isBlocked ? 'Utilizador desbloqueado.' : 'Utilizador bloqueado.');
+    if (isVisible('messagesView')) refreshDmSidebar();
+  }
   async function loadNotifications() {
     const box = $('notificationsList');
     const { data, error } = await sb.from('notifications')
-      .select('id,content,created_at,actor_id,profiles:actor_id(username)')
+      .select('id,type,created_at,actor_id')
       .eq('user_id', me()).order('created_at', { ascending: false }).limit(50);
     if (error) { box.innerHTML = '<p class="muted-s pad">Erro ao carregar notificações.</p>'; return; }
     if (!data.length) { box.innerHTML = '<p class="muted-s pad">Nenhuma notificação por enquanto.</p>'; return; }
+    await hydrate(data.map((n) => n.actor_id));
     box.innerHTML = data.map((n) => `
-      <div class="notif"><b class="accent link-like" data-act="open-profile" data-id="${n.actor_id}">@${esc(n.profiles?.username || 'alguém')}</b>
-      <span>${esc(n.content)}</span><div class="meta">📅 ${esc(fmtDateTime(n.created_at))}</div></div>`).join('');
+      <div class="notif"><b class="accent link-like" data-act="open-profile" data-id="${esc(n.actor_id)}">@${esc(nameOf(n.actor_id))}</b>
+      <span>${esc(NOTIF_TEXT[n.type] || 'teve uma atividade no teu perfil.')}</span><div class="meta">📅 ${esc(fmtDateTime(n.created_at))}</div></div>`).join('');
   }
 
   // ============================================================
@@ -803,27 +820,27 @@
       return;
     }
     nav.innerHTML = state.subjects.map((s) =>
-      `<button class="side-action" data-act="open-subject" data-id="${s.id}">📓 ${esc(s.name)}</button>`).join('');
+      `<button class="side-action" data-act="open-subject" data-id="${esc(s.id)}">📓 ${esc(s.name)}</button>`).join('');
     cards.innerHTML = state.subjects.map((s) =>
-      `<div class="subject-card" data-act="open-subject" data-id="${s.id}"><b>${esc(s.name)}</b><small>Ver anotações e tarefas</small></div>`).join('');
+      `<div class="subject-card" data-act="open-subject" data-id="${esc(s.id)}"><b>${esc(s.name)}</b><small>Ver anotações e tarefas</small></div>`).join('');
   }
-
   async function createSubject() {
     const name = (prompt('Nome da Matéria (ex: Matemática, Física):') || '').trim().slice(0, 80);
-    if (!name) return;
+    if (!name || tooFast('subject', 800)) return;
     const { error } = await sb.from('subjects').insert([{ user_id: me(), name }]);
-    if (error) { toast('Erro ao criar matéria: ' + error.message); return; }
+    if (error) { fail('Erro ao criar matéria:', error); return; }
     await loadSubjects(); loadDashboardStats();
   }
-
   function openSubject(id) {
+    if (!UUID_RE.test(id)) return;
     const sub = state.subjects.find((s) => s.id === id); if (!sub) return;
-    dropChan('group'); dropChan('dm'); dropProfileRealtime();
+    dropChan('group'); dropChan('dm');
     state.subjectId = id; setActiveNav(null); showView('subjectView');
     $('breadcrumb').textContent = '📓 ' + sub.name;
     $('subjectTitle').textContent = sub.name;
+    $('notes').maxLength = MAX_NOTES;
     $('notes').value = '';
-    sb.from('subjects').select('notes').eq('id', id).maybeSingle().then(({ data }) => {
+    sb.from('subjects').select('notes').eq('id', id).eq('user_id', me()).maybeSingle().then(({ data }) => {
       if (state.subjectId === id) $('notes').value = data?.notes || '';
     });
     loadSubjectTasks(id); loadSubjectContents(id);
@@ -832,21 +849,18 @@
         () => loadSubjectContents(id))
       .subscribe());
   }
-
   async function saveNotes() {
     if (!state.subjectId) return;
-    state.lastSavedNotes = $('notes').value;
-    const { error } = await sb.from('subjects').update({ notes: $('notes').value }).eq('id', state.subjectId).eq('user_id', me());
-    toast(error ? 'Erro ao salvar: ' + error.message : 'Anotações salvas com sucesso!');
+    const notes = $('notes').value.slice(0, MAX_NOTES);
+    const { error } = await sb.from('subjects').update({ notes }).eq('id', state.subjectId).eq('user_id', me());
+    if (error) fail('Erro ao salvar:', error); else toast('Anotações salvas com sucesso!');
   }
-
   async function deleteSubject() {
     if (!state.subjectId || !confirm('Deseja excluir esta matéria? As tarefas e arquivos dela também serão removidos.')) return;
     const { error } = await sb.from('subjects').delete().eq('id', state.subjectId).eq('user_id', me());
-    if (error) { toast('Erro: ' + error.message); return; }
+    if (error) { fail('Erro:', error); return; }
     await loadSubjects(); navigate('dashboard');
   }
-
   async function createTask(subjectId = null) {
     const title = (prompt('Nome da prova, lembrete ou tarefa:') || '').trim().slice(0, 200);
     if (!title) return;
@@ -854,28 +868,27 @@
     if (raw === null) return;
     const due = raw.trim();
     if (due && !isValidDate(due)) { toast('Data inválida. Use AAAA-MM-DD.'); return; }
+    if (tooFast('task', 600)) return;
     const { error } = await sb.from('tasks').insert([{ user_id: me(), subject_id: subjectId, title, due_date: due || null }]);
-    if (error) { toast('Erro ao criar tarefa: ' + error.message); return; }
+    if (error) { fail('Erro ao criar tarefa:', error); return; }
     refreshTasks();
   }
-
   function refreshTasks() {
     loadTasks();
     if (isVisible('allTasksView')) loadAllTasksView();
     if (isVisible('subjectView') && state.subjectId) loadSubjectTasks(state.subjectId);
     if (isVisible('dashboard')) loadDashboardStats();
   }
-
   async function toggleTask(id, done) {
+    if (!UUID_RE.test(id)) return;
     const { error } = await sb.from('tasks').update({ completed: !done }).eq('id', id).eq('user_id', me());
-    if (error) toast('Erro: ' + error.message); else refreshTasks();
+    if (error) fail('Erro:', error); else refreshTasks();
   }
   async function deleteTask(id) {
-    if (!confirm('Deseja excluir esta tarefa?')) return;
+    if (!UUID_RE.test(id) || !confirm('Deseja excluir esta tarefa?')) return;
     const { error } = await sb.from('tasks').delete().eq('id', id).eq('user_id', me());
-    if (error) toast('Erro: ' + error.message); else refreshTasks();
+    if (error) fail('Erro:', error); else refreshTasks();
   }
-
   async function loadSubjectTasks(subjectId) {
     const box = $('tasks');
     const { data: tasks } = await sb.from('tasks').select('*').eq('subject_id', subjectId)
@@ -884,12 +897,11 @@
     if (!tasks?.length) { box.innerHTML = '<small class="muted-s">Nenhuma tarefa pendente.</small>'; return; }
     box.innerHTML = tasks.map((t) => `
       <div class="list-row">
-        <button class="check ${t.completed ? 'done' : ''}" data-act="toggle-task" data-id="${t.id}" data-done="${t.completed ? 1 : 0}" aria-label="Concluir tarefa"></button>
+        <button class="check ${t.completed ? 'done' : ''}" data-act="toggle-task" data-id="${esc(t.id)}" data-done="${t.completed ? 1 : 0}" aria-label="Concluir tarefa"></button>
         <span class="grow wrap"><b class="${t.completed ? 'line-through' : ''}">${esc(t.title)}</b> <small class="accent">(${esc(t.due_date || 'Sem data')})</small></span>
-        <button class="x-btn" data-act="delete-task" data-id="${t.id}" aria-label="Excluir tarefa">✕</button>
+        <button class="x-btn" data-act="delete-task" data-id="${esc(t.id)}" aria-label="Excluir tarefa">✕</button>
       </div>`).join('');
   }
-
   async function loadTasks() {
     const box = $('upcoming');
     const { data: tasks } = await sb.from('tasks').select('id,title,due_date').eq('user_id', me())
@@ -898,7 +910,6 @@
     box.innerHTML = tasks.map((t) => `
       <div class="list-row"><div class="grow wrap"><b>${esc(t.title)}</b></div><span class="accent shrink">${esc(t.due_date || '')}</span></div>`).join('');
   }
-
   async function loadAllTasksView() {
     const box = $('globalTasksList');
     const { data: tasks, error } = await sb.from('tasks').select('*').eq('user_id', me())
@@ -906,13 +917,12 @@
     if (error || !tasks?.length) { box.innerHTML = '<p class="muted-s pad">Nenhuma prova ou tarefa registada.</p>'; return; }
     box.innerHTML = tasks.map((t) => `
       <div class="panel task-card">
-        <button class="check ${t.completed ? 'done' : ''}" data-act="toggle-task" data-id="${t.id}" data-done="${t.completed ? 1 : 0}" aria-label="Concluir tarefa"></button>
+        <button class="check ${t.completed ? 'done' : ''}" data-act="toggle-task" data-id="${esc(t.id)}" data-done="${t.completed ? 1 : 0}" aria-label="Concluir tarefa"></button>
         <div class="grow wrap"><h3 class="${t.completed ? 'line-through' : ''}">${esc(t.title)}</h3>
           <p>Data de Entrega / Prova: <b>${esc(t.due_date || 'Não definida')}</b></p></div>
-        <button class="btn-sm btn-red big" data-act="delete-task" data-id="${t.id}">Excluir</button>
+        <button class="btn-sm btn-red big" data-act="delete-task" data-id="${esc(t.id)}">Excluir</button>
       </div>`).join('');
   }
-
   async function loadDashboardStats() {
     const box = $('stats'); if (!box) return;
     const { data } = await sb.from('tasks').select('completed,due_date').eq('user_id', me());
@@ -924,51 +934,46 @@
     box.innerHTML = stat(state.subjects.length, 'Matérias') + stat(pending.length, 'Tarefas pendentes')
       + stat(tasks.length - pending.length, 'Concluídas') + stat(soon, 'Nos próximos 7 dias');
   }
-
   function loadDashboard() { loadSubjects().then(loadDashboardStats); loadTasks(); }
-
   function openQuickNote() {
     if (!state.subjects.length) { toast('Crie uma matéria primeiro.'); return; }
     openModal(`<h2 class="modal-title">Nova anotação</h2>
-      <label>Matéria<select id="qnSubject">${state.subjects.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label>
+      <label>Matéria<select id="qnSubject">${state.subjects.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select></label>
       <label>Anotação<textarea id="qnText" rows="6" maxlength="5000"></textarea></label>
       <button class="primary full" data-act="save-quick-note">Salvar anotação</button>`);
   }
   async function saveQuickNote() {
     const id = $('qnSubject').value, text = $('qnText').value.trim();
-    if (!text) return;
+    if (!text || !UUID_RE.test(id)) return;
     const { data } = await sb.from('subjects').select('notes').eq('id', id).eq('user_id', me()).maybeSingle();
-    const notes = ((data?.notes || '') + (data?.notes ? '\n\n' : '') + text);
+    const notes = ((data?.notes || '') + (data?.notes ? '\n\n' : '') + text).slice(0, MAX_NOTES);
     const { error } = await sb.from('subjects').update({ notes }).eq('id', id).eq('user_id', me());
-    if (error) { toast('Erro: ' + error.message); return; }
+    if (error) { fail('Erro:', error); return; }
     closeModal(); toast('Anotação adicionada à matéria!');
     if (state.subjectId === id) $('notes').value = notes;
   }
-
   async function addLink() {
     if (!state.subjectId) return;
     const title = (prompt('Título do link ou vídeo:') || '').trim().slice(0, 150);
     const url = safeUrl(prompt('URL (link do site ou vídeo):') || '');
-    if (!title || !url) { toast('Informe um título e uma URL válida (http/https).'); return; }
+    if (!title || !url || url.length > 2048) { toast('Informe um título e uma URL válida (http/https).'); return; }
     const isVideo = /youtube\.com|youtu\.be|vimeo\.com/i.test(url);
     const { error } = await sb.from('subject_contents').insert([
       { subject_id: state.subjectId, user_id: me(), title, type: isVideo ? 'video' : 'link', url, content: title }]);
-    if (error) toast('Erro: ' + error.message); else loadSubjectContents(state.subjectId);
+    if (error) fail('Erro:', error); else loadSubjectContents(state.subjectId);
   }
-
   async function uploadSubjectFile(file) {
-    if (!file || !state.subjectId) return;
+    if (!file || !state.subjectId || tooFast('upload', 1000)) return;
     try {
       toast('A enviar arquivo...');
       const url = await uploadFile(file, 'subjects', [...IMG_TYPES, ...VID_TYPES, ...DOC_TYPES]);
       const type = file.type.startsWith('image/') ? 'image' : 'file';
       const { error } = await sb.from('subject_contents').insert([
-        { subject_id: state.subjectId, user_id: me(), title: file.name.slice(0, 150), type, url, content: file.name }]);
+        { subject_id: state.subjectId, user_id: me(), title: file.name.slice(0, 150), type, url, content: file.name.slice(0, 150) }]);
       if (error) throw error;
       toast('Arquivo enviado com sucesso!'); loadSubjectContents(state.subjectId);
-    } catch (err) { toast('Erro ao enviar arquivo: ' + err.message); }
+    } catch (err) { toast('Erro ao enviar arquivo: ' + uploadErr(err)); }
   }
-
   async function loadSubjectContents(subjectId) {
     const { data: contents } = await sb.from('subject_contents').select('*').eq('subject_id', subjectId)
       .eq('user_id', me()).order('created_at', { ascending: true });
@@ -977,22 +982,22 @@
     const files = (contents || []).filter((c) => c.type === 'file' || c.type === 'image');
     $('links').innerHTML = links.length ? links.map((l) => `
       <div class="list-row"><a class="link grow wrap" style="text-decoration:none" href="${esc(safeUrl(l.url))}" target="_blank" rel="noopener noreferrer">🔗 ${esc(l.title)}</a>
-      <button class="x-btn" data-act="delete-content" data-id="${l.id}" aria-label="Excluir">✕</button></div>`).join('')
+      <button class="x-btn" data-act="delete-content" data-id="${esc(l.id)}" aria-label="Excluir">✕</button></div>`).join('')
       : '<small class="muted-s">Nenhum link adicionado.</small>';
     $('files').innerHTML = files.length ? files.map((f) => {
       const url = esc(safeUrl(f.url));
-      const preview = f.type === 'image'
+      const img = mediaUrl(f.url);
+      const preview = f.type === 'image' && img
         ? `<div class="file-head"><span class="wrap">🖼 ${esc(f.title)}</span><a class="link" style="text-decoration:none;font-size:12px" href="${url}" target="_blank" rel="noopener noreferrer">🔍 Abrir original</a></div>
-           <div class="thumb"><a href="${url}" target="_blank" rel="noopener noreferrer"><img src="${url}" alt="${esc(f.title)}" loading="lazy" decoding="async"></a></div>`
+           <div class="thumb"><a href="${url}" target="_blank" rel="noopener noreferrer"><img src="${esc(img)}" alt="${esc(f.title)}" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a></div>`
         : `<a class="link wrap" style="text-decoration:none" href="${url}" target="_blank" rel="noopener noreferrer">📄 ${esc(f.title)} (Baixar/Ver)</a>`;
-      return `<div class="list-row file-preview"><div class="grow">${preview}</div><button class="x-btn" data-act="delete-content" data-id="${f.id}" aria-label="Excluir">✕</button></div>`;
+      return `<div class="list-row file-preview"><div class="grow">${preview}</div><button class="x-btn" data-act="delete-content" data-id="${esc(f.id)}" aria-label="Excluir">✕</button></div>`;
     }).join('') : '<small class="muted-s">Nenhum arquivo enviado.</small>';
   }
-
   async function deleteContent(id) {
-    if (!confirm('Deseja excluir este item?')) return;
+    if (!UUID_RE.test(id) || !confirm('Deseja excluir este item?')) return;
     const { error } = await sb.from('subject_contents').delete().eq('id', id).eq('user_id', me());
-    if (error) toast('Erro: ' + error.message); else if (state.subjectId) loadSubjectContents(state.subjectId);
+    if (error) fail('Erro:', error); else if (state.subjectId) loadSubjectContents(state.subjectId);
   }
 
   // ============================================================
@@ -1002,76 +1007,109 @@
     const div = document.createElement('div');
     div.className = 'bubble' + (mine ? ' me' : '');
     div.dataset.id = msg.id;
-    const url = safeUrl(msg.media_url || '');
+    const url = mediaUrl(msg.media_url || '');
     let media = '';
     if (url) {
-      const isVideo = msg.media_type === 'video' || /\.(mp4|webm|ogg)(\?|$)/i.test(url);
+      const isVideo = msg.media_type === 'video' || /\.(mp4|webm)(\?|$)/i.test(url);
       media = isVideo
         ? `<div class="bubble-media"><video src="${esc(url)}" controls preload="metadata"></video></div>`
-        : `<div class="bubble-media"><a href="${esc(url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(url)}" alt="Imagem enviada" loading="lazy" decoding="async"></a></div>`;
+        : `<div class="bubble-media"><a href="${esc(url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(url)}" alt="Imagem enviada" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a></div>`;
     }
     div.innerHTML = (author ? `<div class="bubble-author">@${esc(author)}</div>` : '')
       + (msg.content ? `<div>${linkify(msg.content)}</div>` : '') + media;
     return div;
   }
   function appendBubble(container, msg, mine, author) {
-    if (!container || container.querySelector(`[data-id="${msg.id}"]`)) return;
+    if (!container || !msg?.id || [...container.children].some((c) => c.dataset?.id === msg.id)) return;
     container.querySelector('.empty')?.remove();
     container.appendChild(createBubble(msg, mine, author));
     container.scrollTop = container.scrollHeight;
   }
 
   // ============================================================
-  // GRUPOS
+  // GRUPOS (só membros veem; só o dono convida contatos aceitos)
   // ============================================================
   async function loadGroups() {
     dropChan('group'); state.groupId = null;
     $('groupChat').classList.add('hidden'); $('groupsList').classList.remove('hidden');
     const box = $('groupsList');
     const [g, m] = await Promise.all([
-      sb.from('groups').select('id,name').order('created_at', { ascending: false }),
+      sb.from('groups').select('id,name,user_id').order('created_at', { ascending: false }),
       sb.from('group_members').select('group_id').eq('user_id', me())
     ]);
-    if (g.error) { box.innerHTML = '<p class="muted-s pad">Erro ao carregar os grupos (rode o supabase.sql).</p>'; return; }
+    if (g.error) { box.innerHTML = '<p class="muted-s pad">Erro ao carregar os grupos.</p>'; return; }
     state.groups = g.data || [];
     state.myGroups = new Set((m.data || []).map((x) => x.group_id));
-    if (!state.groups.length) { box.innerHTML = '<p class="muted-s pad">Nenhum grupo criado. Crie o primeiro acima!</p>'; return; }
+    if (!state.groups.length) { box.innerHTML = '<p class="muted-s pad">Você ainda não participa de nenhum grupo. Crie o primeiro acima ou peça um convite!</p>'; return; }
     box.innerHTML = state.groups.map((gr) => `
-      <div class="panel group-card" data-act="enter-group" data-id="${gr.id}">
+      <div class="panel group-card" data-act="enter-group" data-id="${esc(gr.id)}">
         <div class="row"><div class="grow"><h3>👥 ${esc(gr.name)}</h3>
           <p>Clique para abrir a sala de aula / chat do grupo.</p></div>
-        <button class="primary" style="padding:6px 14px;font-size:12px" data-act="enter-group" data-id="${gr.id}">Entrar no Grupo</button></div>
+        <button class="primary" style="padding:6px 14px;font-size:12px" data-act="enter-group" data-id="${esc(gr.id)}">Abrir Grupo</button></div>
       </div>`).join('');
   }
-
   async function createGroup() {
     const name = (prompt('Nome do Grupo de Estudo:') || '').trim().slice(0, 80);
-    if (!name) return;
+    if (!name || tooFast('group', 1500)) return;
     const { error } = await sb.from('groups').insert([{ user_id: me(), name }]);
-    if (error) { toast('Erro ao criar grupo: ' + error.message); return; }
+    if (error) { fail('Erro ao criar grupo:', error); return; }
     loadGroups();
   }
-
+  function renderGroupTools(group) {
+    $('inviteMemberBtn')?.remove();
+    if (group.user_id !== me()) return;
+    const head = document.querySelector('#groupChat .chat-head'); if (!head) return;
+    const b = document.createElement('button');
+    b.id = 'inviteMemberBtn'; b.type = 'button'; b.className = 'btn-secondary';
+    b.dataset.act = 'invite-member'; b.textContent = '➕ Convidar contato';
+    head.appendChild(b);
+  }
+  async function openInviteMember() {
+    const gid = state.groupId;
+    const group = state.groups.find((g) => g.id === gid);
+    if (!group || group.user_id !== me()) return;
+    openModal(`<h2 class="modal-title">Convidar para o grupo</h2>
+      <div id="inviteBox" class="stack lg scroll-box"><p class="muted-s">A carregar...</p></div>`);
+    const uid = me();
+    const [acc, mem] = await Promise.all([
+      sb.from('contact_requests').select('sender_id,receiver_id').eq('status', 'accepted')
+        .or(`sender_id.eq.${uid},receiver_id.eq.${uid}`),
+      sb.from('group_members').select('user_id').eq('group_id', gid)
+    ]);
+    const inGroup = new Set((mem.data || []).map((x) => x.user_id));
+    const ids = (acc.data || []).map((r) => (r.sender_id === uid ? r.receiver_id : r.sender_id)).filter((i) => !inGroup.has(i));
+    await hydrate(ids);
+    const box = $('inviteBox'); if (!box) return;
+    box.innerHTML = ids.length ? ids.map((id) => `
+      <div class="person-row"><div class="person-main">${avatarHtml(profileCache.get(id))}<b>@${esc(nameOf(id))}</b></div>
+      <button class="primary" style="padding:6px 14px;font-size:12px" data-act="add-member" data-id="${esc(id)}">Adicionar</button></div>`).join('')
+      : '<p class="muted-s">Nenhum contato disponível para adicionar.</p>';
+  }
+  async function addMember(userId) {
+    if (!UUID_RE.test(userId) || !state.groupId || tooFast('member', 600)) return;
+    const { error } = await sb.from('group_members').insert([{ group_id: state.groupId, user_id: userId }]);
+    if (error) { fail('Erro ao adicionar membro:', error); return; }
+    toast('Membro adicionado!'); openInviteMember();
+  }
   async function enterGroup(id) {
+    if (!UUID_RE.test(id)) return;
     const group = state.groups.find((g) => g.id === id); if (!group) return;
-    if (!state.myGroups.has(id)) {
-      const { error } = await sb.from('group_members').insert([{ group_id: id, user_id: me() }]);
-      if (error) { toast('Erro ao entrar no grupo: ' + error.message); return; }
-      state.myGroups.add(id);
-    }
+    if (!state.myGroups.has(id)) { toast('Você não é membro deste grupo.'); return; }
     state.groupId = id; state.groupFile = null;
     $('groupFileReady').classList.add('hidden');
     $('groupsList').classList.add('hidden'); $('groupChat').classList.remove('hidden');
     $('groupChatTitle').textContent = '👥 ' + group.name;
+    renderGroupTools(group);
     const box = $('chatMessages');
     box.innerHTML = '<p class="muted-s center">A carregar mensagens...</p>';
-    const { data, error } = await sb.from('group_messages').select('*, profiles:user_id(username)')
+    const { data, error } = await sb.from('group_messages').select('id,user_id,content,media_url,media_type,created_at')
       .eq('group_id', id).order('created_at', { ascending: false }).limit(200);
     if (state.groupId !== id) return;
     if (error) { box.innerHTML = '<p class="muted-s center">Erro ao carregar mensagens.</p>'; return; }
+    await hydrate(data.map((m) => m.user_id));
     box.innerHTML = '';
     if (!data.length) box.innerHTML = '<p class="empty" style="margin:auto">Nenhuma mensagem neste grupo ainda. Seja o primeiro a participar!</p>';
-    data.reverse().forEach((m) => appendBubble(box, m, m.user_id === me(), m.profiles?.username || 'utilizador'));
+    data.reverse().forEach((m) => appendBubble(box, m, m.user_id === me(), nameOf(m.user_id)));
     setChan('group', sb.channel('group-' + id)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'group_messages', filter: `group_id=eq.${id}` },
         async (payload) => {
@@ -1079,11 +1117,10 @@
           appendBubble($('chatMessages'), payload.new, payload.new.user_id === me(), author);
         }).subscribe());
   }
-
   async function sendGroupMessage() {
-    if (!state.groupId) return;
+    if (!state.groupId || tooFast('gmsg', 500)) return;
     const input = $('chatInput');
-    const content = input.value.trim();
+    const content = input.value.trim().slice(0, 2000);
     const file = state.groupFile;
     if (!content && !file) return;
     input.value = ''; state.groupFile = null; $('groupFileReady').classList.add('hidden');
@@ -1092,11 +1129,10 @@
       media_url: file?.url || null, media_type: file?.type || null
     }]);
     if (error) {
-      toast('Erro ao enviar mensagem: ' + error.message);
+      fail('Erro ao enviar mensagem:', error);
       input.value = content; state.groupFile = file; if (file) $('groupFileReady').classList.remove('hidden');
     }
   }
-
   async function handleGroupFile(e) {
     const file = e.target.files[0]; e.target.value = '';
     if (!file) return;
@@ -1106,11 +1142,12 @@
       state.groupFile = { url, type: file.type.startsWith('video/') ? 'video' : 'image' };
       $('groupFileReady').classList.remove('hidden');
       toast(state.groupFile.type === 'video' ? '📹 Vídeo pronto para enviar!' : '🖼 Imagem pronta para enviar!');
-    } catch (err) { toast('Erro ao enviar mídia: ' + err.message); }
+    } catch (err) { toast('Erro ao enviar mídia: ' + uploadErr(err)); }
   }
 
   // ---------- Compartilhar post ----------
   async function openShare(postId) {
+    if (!UUID_RE.test(postId)) return;
     const { data } = await sb.from('group_members').select('groups(id,name)').eq('user_id', me());
     const groups = (data || []).map((x) => x.groups).filter(Boolean);
     const snippet = (postCache.get(postId)?.content || '').slice(0, 80);
@@ -1119,14 +1156,14 @@
       <label>ENVIAR PARA GRUPO DE ESTUDOS
         <input type="text" id="groupSearchInput" placeholder="🔍 Pesquisar grupo..." autocomplete="off"></label>
       <div class="stack" style="max-height:140px;overflow-y:auto">
-        ${groups.length ? groups.map((g) => `<div class="share-item" data-name="${esc(g.name.toLowerCase())}" data-act="share-group" data-group="${g.id}" data-post="${postId}" data-gname="${esc(g.name)}">
+        ${groups.length ? groups.map((g) => `<div class="share-item" data-name="${esc(g.name.toLowerCase())}" data-act="share-group" data-group="${esc(g.id)}" data-post="${esc(postId)}" data-gname="${esc(g.name)}">
           <span>👥 ${esc(g.name)}</span><span class="share-tag">Enviar</span></div>`).join('')
           : '<p class="muted-s center">Você ainda não participa de nenhum grupo.</p>'}
       </div>
-      <button class="primary full" style="margin-top:14px" data-act="copy-link" data-post="${postId}">🔗 Copiar Link da Publicação</button>`);
+      <button class="primary full" style="margin-top:14px" data-act="copy-link" data-post="${esc(postId)}">🔗 Copiar Link da Publicação</button>`);
   }
-
   async function sendPostToGroup(groupId, postId, groupName) {
+    if (!UUID_RE.test(groupId) || !UUID_RE.test(postId) || tooFast('share', 1000)) return;
     const post = postCache.get(postId); if (!post) return;
     const link = `${location.origin}${location.pathname}#post-${postId}`;
     const content = `📢 [POST COMPARTILHADO]\n"${post.content.slice(0, 300)}"\n${link}`;
@@ -1134,10 +1171,9 @@
       group_id: groupId, user_id: me(), content,
       media_url: post.media_url || null, media_type: post.media_url ? 'image' : null
     }]);
-    if (error) { toast('❌ Erro ao enviar post para o grupo: ' + error.message); return; }
+    if (error) { fail('❌ Erro ao enviar post para o grupo:', error); return; }
     closeModal(); toast(`✅ Publicação enviada para o grupo "${groupName}"!`);
   }
-
   function copyPostLink(postId) {
     const url = `${location.origin}${location.pathname}#post-${postId}`;
     (navigator.clipboard?.writeText(url) || Promise.reject()).then(
@@ -1153,71 +1189,66 @@
     $('dmChatBox').classList.add('hidden'); $('dmPlaceholder').classList.remove('hidden');
     refreshDmSidebar();
   }
-
   async function refreshDmSidebar() {
     const uid = me();
     const [acc, pend] = await Promise.all([
       sb.from('contact_requests').select('sender_id,receiver_id').eq('status', 'accepted')
         .or(`sender_id.eq.${uid},receiver_id.eq.${uid}`),
-      sb.from('contact_requests').select('id, profiles:sender_id(username)').eq('receiver_id', uid).eq('status', 'pending')
+      sb.from('contact_requests').select('id,sender_id').eq('receiver_id', uid).eq('status', 'pending')
     ]);
     const friendIds = (acc.data || []).map((r) => (r.sender_id === uid ? r.receiver_id : r.sender_id));
-    let friends = [];
-    if (friendIds.length) {
-      const { data } = await sb.from('profiles').select('id,username').in('id', friendIds);
-      friends = data || [];
-    }
     const pending = pend.data || [];
+    await hydrate([...friendIds, ...pending.map((r) => r.sender_id)]);
     $('pendingRequestsContainer').innerHTML = pending.length ? pending.map((r) => `
-      <div class="person-row" style="display:block"><b>@${esc(r.profiles?.username || 'utilizador')}</b> quer conversar.
+      <div class="person-row" style="display:block"><b>@${esc(nameOf(r.sender_id))}</b> quer conversar.
         <div style="display:flex;gap:6px;margin-top:8px">
-          <button class="primary" style="flex:1;padding:4px;font-size:11px" data-act="respond-request" data-id="${r.id}" data-status="accepted">Aceitar</button>
-          <button class="btn-sm btn-red" style="flex:1" data-act="respond-request" data-id="${r.id}" data-status="rejected">Recusar</button>
+          <button class="primary" style="flex:1;padding:4px;font-size:11px" data-act="respond-request" data-id="${esc(r.id)}" data-status="accepted">Aceitar</button>
+          <button class="btn-sm btn-red" style="flex:1" data-act="respond-request" data-id="${esc(r.id)}" data-status="rejected">Recusar</button>
         </div></div>`).join('') : '<small class="muted-s">Nenhum convite pendente.</small>';
-    $('friendsListContainer').innerHTML = friends.length ? friends.map((f) => `
-      <div class="person-row click" data-act="open-dm" data-id="${f.id}" data-name="${esc(f.username)}"><b>@${esc(f.username)}</b></div>`).join('')
+    $('friendsListContainer').innerHTML = friendIds.length ? friendIds.map((id) => `
+      <div class="person-row click" data-act="open-dm" data-id="${esc(id)}" data-name="${esc(nameOf(id))}"><b>@${esc(nameOf(id))}</b></div>`).join('')
       : '<small class="muted-s">Sem contactos aceites. Pesquise alguém acima para enviar convite!</small>';
   }
-
   async function searchUsers() {
     const box = $('searchResultsContainer');
-    const q = $('userSearchInput').value.trim().replace(/^@/, '').toLowerCase();
-    if (!q) { box.innerHTML = ''; return; }
+    const q = $('userSearchInput').value.trim().replace(/^@/, '').toLowerCase().slice(0, 30);
+    if (q.length < 2) { box.innerHTML = ''; return; }
     const safe = q.replace(/[\\%_]/g, (m) => '\\' + m);
-    const { data } = await sb.from('profiles').select('id,username').neq('id', me()).ilike('username', `%${safe}%`).limit(5);
+    const { data } = await sb.from('public_profiles').select('id,username,avatar_url,bio,is_pro')
+      .neq('id', me()).ilike('username', `%${safe}%`).limit(5);
+    (data || []).forEach((p) => profileCache.set(p.id, p));
     box.innerHTML = data?.length ? data.map((p) => `
-      <div class="person-row click" data-act="open-profile" data-id="${p.id}"><b>@${esc(p.username)}</b>
+      <div class="person-row click" data-act="open-profile" data-id="${esc(p.id)}"><b>@${esc(p.username)}</b>
       <span class="accent" style="font-size:11px">Ver Perfil</span></div>`).join('')
       : '<small class="muted-s">Nenhum utilizador encontrado.</small>';
   }
-
   async function sendContactRequest(targetId, name, resendId) {
-    if (!UUID_RE.test(targetId)) return;
+    if (!UUID_RE.test(targetId) || tooFast('contact', 1500)) return;
     if (resendId && UUID_RE.test(resendId)) await sb.from('contact_requests').delete().eq('id', resendId);
     const { error } = await sb.from('contact_requests').insert([{ sender_id: me(), receiver_id: targetId, status: 'pending' }]);
-    if (error) { toast('Erro ao enviar convite: ' + error.message); return; }
-    notify(targetId, 'request', 'enviou-te um convite de contacto.');
+    if (error) {
+      toast(error.code === '23505' ? 'Já existe um convite ou contato com este utilizador.' : 'Erro ao enviar convite: ' + errMsg(error));
+      return;
+    }
     toast(`✅ Convite de contacto enviado para @${name}!`); closeModal();
   }
-
   async function respondRequest(id, status, closeAfter) {
-    if (!['accepted', 'rejected'].includes(status)) return;
+    if (!UUID_RE.test(id) || !['accepted', 'rejected'].includes(status)) return;
     const { error } = await sb.from('contact_requests').update({ status }).eq('id', id).eq('receiver_id', me());
-    if (error) { toast('Erro ao responder convite: ' + error.message); return; }
+    if (error) { fail('Erro ao responder convite:', error); return; }
     if (closeAfter) closeModal();
     toast(status === 'accepted' ? 'Convite aceito!' : 'Convite recusado.');
     if (isVisible('messagesView')) refreshDmSidebar();
   }
-
   async function openDm(targetId, name) {
     if (!UUID_RE.test(targetId)) return;
-    state.dmUserId = targetId; state.dmUserName = name;
+    state.dmUserId = targetId;
     $('dmPlaceholder').classList.add('hidden'); $('dmChatBox').classList.remove('hidden');
     $('dmChatTitle').textContent = '💬 Conversa com @' + name;
     const box = $('dmMessagesList');
     box.innerHTML = '<p class="muted-s center">A carregar mensagens...</p>';
     const uid = me();
-    const { data, error } = await sb.from('direct_messages').select('*')
+    const { data, error } = await sb.from('direct_messages').select('id,sender_id,receiver_id,content,media_url,media_type,created_at')
       .or(`and(sender_id.eq.${uid},receiver_id.eq.${targetId}),and(sender_id.eq.${targetId},receiver_id.eq.${uid})`)
       .order('created_at', { ascending: false }).limit(200);
     if (state.dmUserId !== targetId) return;
@@ -1225,32 +1256,33 @@
     box.innerHTML = '';
     if (!data.length) box.innerHTML = '<p class="empty" style="margin:auto">Nenhuma mensagem privada ainda. Comece a conversar!</p>';
     data.reverse().forEach((m) => appendBubble(box, m, m.sender_id === uid));
+    const onMsg = (p) => {
+      const m = p.new;
+      if ((m.sender_id === uid && m.receiver_id === targetId) || (m.sender_id === targetId && m.receiver_id === uid)) {
+        appendBubble($('dmMessagesList'), m, m.sender_id === uid);
+      }
+    };
     setChan('dm', sb.channel(`dm-${uid}-${targetId}`)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'direct_messages' }, (p) => {
-        const m = p.new;
-        if ((m.sender_id === uid && m.receiver_id === targetId) || (m.sender_id === targetId && m.receiver_id === uid)) {
-          appendBubble($('dmMessagesList'), m, m.sender_id === uid);
-        }
-      }).subscribe());
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'direct_messages', filter: `receiver_id=eq.${uid}` }, onMsg)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'direct_messages', filter: `sender_id=eq.${uid}` }, onMsg)
+      .subscribe());
   }
-
   async function sendDm() {
-    if (!state.dmUserId) return;
+    if (!state.dmUserId || tooFast('dm', 500)) return;
     const input = $('dmInput');
-    const content = input.value.trim(); if (!content) return;
+    const content = input.value.trim().slice(0, 2000); if (!content) return;
     input.value = '';
     const { error } = await sb.from('direct_messages').insert([{ sender_id: me(), receiver_id: state.dmUserId, content }]);
-    if (error) { toast('Erro ao enviar mensagem: ' + error.message); input.value = content; }
+    if (error) { fail('Erro ao enviar mensagem:', error); input.value = content; }
   }
 
   // ============================================================
-  // ADMIN (a segurança real está nas policies do banco)
+  // ADMIN — toda ação passa por RPC que valida o admin no banco
   // ============================================================
   function renderAdmin() {
     if (state.profile?.role !== 'admin') { toast('Acesso restrito a administradores.'); navigate('feedView'); return; }
     loadAdminStats(); loadAdminUsers(); loadAdminPosts();
   }
-
   async function loadAdminStats() {
     const count = (q) => q.then((r) => r.count ?? 0);
     const [u, p, po] = await Promise.all([
@@ -1260,321 +1292,102 @@
     ]);
     $('statUsers').textContent = u; $('statPro').textContent = p; $('statPosts').textContent = po;
   }
-
   async function loadAdminUsers() {
     const box = $('adminUsersList');
-    const { data: profiles } = await sb.from('profiles').select('id,username,role,is_pro')
+    const { data: profiles } = await sb.from('profiles').select('id,username,role,is_pro,is_banned')
       .order('created_at', { ascending: false }).limit(100);
     if (!profiles?.length) { box.innerHTML = '<p class="muted-s">Nenhum utilizador registado.</p>'; return; }
     box.innerHTML = profiles.map((p) => {
-      const role = p.role || 'user';
+      const role = p.role === 'admin' ? 'admin' : 'user';
+      const self = p.id === me();
       return `<div class="list-row" style="flex-wrap:wrap">
         <div><b>@${esc(p.username)}</b><span class="pill ${role === 'admin' ? 'admin' : ''}">${esc(role.toUpperCase())}</span>
-        <span class="pill ${p.is_pro ? 'pro' : 'free'}">${p.is_pro ? 'PRO' : 'GRÁTIS'}</span></div>
-        <div style="display:flex;gap:6px">
-          <button class="btn-sm ${p.is_pro ? 'btn-amber' : 'btn-green'}" data-act="admin-toggle-pro" data-id="${p.id}" data-pro="${p.is_pro ? 1 : 0}">${p.is_pro ? 'Remover PRO' : 'Tornar PRO'}</button>
-          <button class="btn-sm btn-blue" data-act="admin-toggle-role" data-id="${p.id}" data-role="${role === 'admin' ? 'user' : 'admin'}">${role === 'admin' ? 'Tornar Utilizador' : 'Tornar Admin'}</button>
+        <span class="pill ${p.is_pro ? 'pro' : 'free'}">${p.is_pro ? 'PRO' : 'GRÁTIS'}</span>${p.is_banned ? '<span class="pill free">BANIDO</span>' : ''}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn-sm ${p.is_pro ? 'btn-amber' : 'btn-green'}" data-act="admin-toggle-pro" data-id="${esc(p.id)}" data-pro="${p.is_pro ? 1 : 0}">${p.is_pro ? 'Remover PRO' : 'Tornar PRO'}</button>
+          ${self ? '' : `<button class="btn-sm btn-blue" data-act="admin-toggle-role" data-id="${esc(p.id)}" data-role="${role === 'admin' ? 'user' : 'admin'}">${role === 'admin' ? 'Tornar Utilizador' : 'Tornar Admin'}</button>
+          <button class="btn-sm btn-red" data-act="admin-toggle-ban" data-id="${esc(p.id)}" data-banned="${p.is_banned ? 1 : 0}">${p.is_banned ? 'Desbanir' : 'Banir'}</button>`}
         </div></div>`;
     }).join('');
   }
-
   async function loadAdminPosts() {
     const box = $('adminPostsList');
-    const { data: posts } = await sb.from('posts').select('id,content,profiles:user_id(username)')
+    const { data: posts } = await sb.from('posts').select('id,user_id,content')
       .order('created_at', { ascending: false }).limit(50);
     if (!posts?.length) { box.innerHTML = '<p class="muted-s">Nenhuma publicação para moderar.</p>'; return; }
+    await hydrate(posts.map((p) => p.user_id));
     box.innerHTML = posts.map((p) => `
-      <div class="list-row"><div class="grow wrap"><b class="accent">@${esc(p.profiles?.username || 'utilizador')}</b>:
+      <div class="list-row"><div class="grow wrap"><b class="accent">@${esc(nameOf(p.user_id))}</b>:
       <span>${esc(p.content || '[Apenas Mídia]')}</span></div>
-      <button class="btn-sm btn-red" data-act="admin-delete-post" data-id="${p.id}">Apagar</button></div>`).join('');
+      <button class="btn-sm btn-red" data-act="admin-delete-post" data-id="${esc(p.id)}">Apagar</button></div>`).join('');
   }
-
   async function adminTogglePro(id, wasPro) {
-    const { error } = await sb.from('profiles').update({ is_pro: !wasPro }).eq('id', id);
-    if (error) toast('Erro: ' + error.message); else { loadAdminUsers(); loadAdminStats(); }
+    if (!UUID_RE.test(id)) return;
+    const { error } = await sb.rpc('admin_set_pro', { target: id, pro: !wasPro });
+    if (error) fail('Erro:', error); else { loadAdminUsers(); loadAdminStats(); }
   }
   async function adminToggleRole(id, newRole) {
+    if (!UUID_RE.test(id) || !['user', 'admin'].includes(newRole)) return;
     if (!confirm(`Deseja alterar o cargo deste utilizador para ${newRole}?`)) return;
-    const { error } = await sb.from('profiles').update({ role: newRole }).eq('id', id);
-    if (error) toast('Erro: ' + error.message); else loadAdminUsers();
+    const { error } = await sb.rpc('admin_set_role', { target: id, new_role: newRole });
+    if (error) fail('Erro:', error); else loadAdminUsers();
+  }
+  async function adminToggleBan(id, wasBanned) {
+    if (!UUID_RE.test(id)) return;
+    let reason = null;
+    if (!wasBanned) {
+      reason = prompt('Motivo do banimento (opcional):');
+      if (reason === null) return;
+    }
+    const { error } = await sb.rpc('admin_ban_user', { target: id, ban: !wasBanned, reason });
+    if (error) fail('Erro:', error); else loadAdminUsers();
   }
   async function adminPublishBanner() {
-    const message = $('adminBannerMsg').value.trim();
-    const type = $('adminBannerType').value;
+    const message = $('adminBannerMsg').value.trim().slice(0, 500);
+    const type = ['info', 'warning', 'success'].includes($('adminBannerType').value) ? $('adminBannerType').value : 'info';
     if (!message) { toast('Escreva a mensagem do comunicado.'); return; }
     const off = await sb.from('global_announcements').update({ is_active: false }).eq('is_active', true);
-    if (off.error) { toast('❌ Erro: ' + off.error.message); return; }
+    if (off.error) { fail('❌ Erro:', off.error); return; }
     const { error } = await sb.from('global_announcements').insert([{ message, type, is_active: true }]);
-    if (error) { toast('❌ Erro ao publicar banner: ' + error.message); return; }
+    if (error) { fail('❌ Erro ao publicar banner:', error); return; }
     $('adminBannerMsg').value = ''; toast('✅ Banner publicado com sucesso!'); loadGlobalBanner();
   }
   async function adminClearBanner() {
     const { error } = await sb.from('global_announcements').update({ is_active: false }).eq('is_active', true);
-    if (error) toast('❌ Erro ao desativar banners: ' + error.message);
+    if (error) fail('❌ Erro ao desativar banners:', error);
     else { toast('✅ Todos os banners foram desativados.'); loadGlobalBanner(); }
   }
   async function adminDeletePost(id) {
-    if (!confirm('Deseja apagar esta publicação?')) return;
-    const { error } = await sb.from('posts').delete().eq('id', id);
-    if (error) { toast('Erro: ' + error.message); return; }
+    if (!UUID_RE.test(id) || !confirm('Deseja apagar esta publicação?')) return;
+    const { error } = await sb.rpc('admin_delete_content', { kind: 'post', item: id });
+    if (error) { fail('Erro:', error); return; }
     $('post-' + id)?.remove(); loadAdminPosts(); loadAdminStats();
   }
 
   // ============================================================
-  // REALTIME DA PLATAFORMA INTEIRA (3 canais persistentes + 1 do perfil)
-  // O Supabase só entrega eventos que o RLS permite ao usuário.
+  // REALTIME PERSISTENTE (eventos respeitam as policies de SELECT)
   // ============================================================
-  const badges = { notificationsView: 0, groupsView: 0, messagesView: 0 };
-  const commentPost = new Map();   // id do comentário -> id do post (contagem exata, sem duplicar)
-  const timers = {};
-  const rtStatus = {};
-  let rtWasDown = false;
-  let hiddenAt = 0;
-  let realtimeBound = false;
-
-  function debounce(key, fn, ms = 300) { clearTimeout(timers[key]); timers[key] = setTimeout(fn, ms); }
-
-  // ---- selos de "não lido" na barra lateral e no título da aba ----
-  function setBadge(view, n) {
-    badges[view] = n;
-    const btn = document.querySelector(`.nav-link[data-target="${view}"]`);
-    if (btn) {
-      let b = btn.querySelector('.nav-badge');
-      if (n > 0) {
-        if (!b) { b = document.createElement('span'); b.className = 'nav-badge'; btn.appendChild(b); }
-        b.textContent = n > 99 ? '99+' : String(n);
-      } else if (b) b.remove();
-    }
-    const total = Object.values(badges).reduce((s, x) => s + x, 0);
-    document.title = (total ? `(${total}) ` : '') + 'Study Order — Rede Social de Estudos';
-  }
-  function bumpBadge(view) { if (!isVisible(view)) setBadge(view, badges[view] + 1); }
-
-  // ---- indicador de conexão + ressincronização ao reconectar ----
-  function trackStatus(key) {
-    return (status) => {
-      rtStatus[key] = status;
-      const ok = Object.values(rtStatus).every((s) => s === 'SUBSCRIBED');
-      const dot = $('rtDot');
-      if (dot) { dot.classList.toggle('off', !ok); dot.title = ok ? 'Tempo real conectado' : 'Reconectando...'; }
-      if (status === 'SUBSCRIBED') { if (rtWasDown) { rtWasDown = false; resyncVisible(); } }
-      else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') rtWasDown = true;
-    };
-  }
-
-  // Recarrega o que está na tela (usado ao reconectar ou ao voltar para a aba depois de um tempo).
-  function resyncVisible() {
-    if (!state.user) return;
-    loadGlobalBanner(); loadSubjects(); loadTasks();
-    loadFollowing().then(refreshFollowButtons);
-    const cur = [...document.querySelectorAll('.view')].find((v) => !v.classList.contains('hidden'))?.id;
-    if (cur === 'feedView') loadPosts(true);
-    else if (cur === 'dashboard') loadDashboardStats();
-    else if (cur === 'allTasksView') loadAllTasksView();
-    else if (cur === 'notificationsView') loadNotifications();
-    else if (cur === 'profileView') loadProfileView();
-    else if (cur === 'messagesView') { refreshDmSidebar(); if (state.dmUserId) openDm(state.dmUserId, state.dmUserName || ''); }
-    else if (cur === 'groupsView') { if (state.groupId) enterGroup(state.groupId); else loadGroups(); }
-    else if (cur === 'subjectView' && state.subjectId) openSubject(state.subjectId);
-    else if (cur === 'adminView') refreshAdmin();
-  }
-
-  function refreshAdmin() {
-    if (state.profile?.role !== 'admin') return;
-    loadAdminStats(); loadAdminUsers(); loadAdminPosts();
-  }
-  function touchAdmin() { if (isVisible('adminView')) debounce('admin', refreshAdmin, 500); }
-
-  // ---- feed ----
-  function onPostUpdated(row) {
-    const card = $('post-' + row.id); if (!card) return;
-    postCache.set(row.id, { ...(postCache.get(row.id) || {}), content: row.content || '', media_url: row.media_url || '' });
-    const body = card.querySelector('.post-body');
-    body.innerHTML = linkify(row.content);
-    const media = safeUrl(row.media_url || '');
-    let box = card.querySelector('.post-media');
-    if (!media) { box?.remove(); return; }
-    if (!box) { box = document.createElement('div'); box.className = 'post-media'; body.after(box); }
-    box.innerHTML = `<a href="${esc(media)}" target="_blank" rel="noopener noreferrer"><img src="${esc(media)}" alt="Imagem da publicação" loading="lazy" decoding="async"></a>`;
-  }
-
-  function setCommentCount(postId, n) {
-    const el = $('comment-count-' + postId);
-    if (el) el.textContent = String(Math.max(0, n));
-  }
-  function countComment(c) {            // +1, idempotente
-    if (!c?.id || commentPost.has(c.id)) return;
-    commentPost.set(c.id, c.post_id);
-    const el = $('comment-count-' + c.post_id);
-    if (el) el.textContent = String((parseInt(el.textContent, 10) || 0) + 1);
-  }
-  function uncountComment(id) {         // -1, idempotente (o DELETE só traz o id do comentário)
-    const postId = commentPost.get(id); if (!postId) return null;
-    commentPost.delete(id);
-    const el = $('comment-count-' + postId);
-    if (el) el.textContent = String(Math.max(0, (parseInt(el.textContent, 10) || 1) - 1));
-    return postId;
-  }
-  function onCommentInsert(c) {
-    countComment(c);
-    const sec = $('comments-section-' + c.post_id);
-    if (sec && !sec.classList.contains('hidden')) loadComments(c.post_id);
-  }
-  function onCommentDelete(old) {
-    const postId = uncountComment(old?.id);
-    const sec = postId && $('comments-section-' + postId);
-    if (sec && !sec.classList.contains('hidden')) loadComments(postId);
-  }
-
-  // ---- perfis (nome, foto, bio, cargo e plano de qualquer usuário) ----
-  function onProfileChange(payload) {
-    const row = payload.new; if (!row?.id) return;
-    if (payload.eventType === 'INSERT') {
-      if (isVisible('profileView')) debounce('sugg', loadSuggestions, 600);
-      touchAdmin(); return;
-    }
-    nameCache.set(row.id, row.username);
-    document.querySelectorAll(`.post-author[data-id="${row.id}"]`).forEach((el) => { el.textContent = '@' + row.username; });
-    if (row.id === me()) {
-      const roleChanged = state.profile?.role !== row.role;
-      const proChanged = state.profile?.is_pro !== row.is_pro;
-      state.profile = { ...state.profile, ...row };
-      $('adminNavBtn').classList.toggle('hidden', row.role !== 'admin');
-      if (isVisible('profileView')) renderProfileHeader();
-      if (roleChanged) toast(row.role === 'admin' ? '🛡️ Você agora é administrador.' : 'Seu cargo foi alterado.');
-      if (roleChanged && row.role !== 'admin' && isVisible('adminView')) navigate('feedView');
-      if (proChanged) toast(row.is_pro ? '⭐ Seu plano PRO foi ativado!' : 'Seu plano PRO foi removido.');
-    } else if (isVisible('profileView')) debounce('sugg', loadSuggestions, 600);
-    touchAdmin();
-  }
-
-  // ---- seguidores (botões do feed, contadores e sugestões) ----
-  function refreshFollowButtons() {
-    document.querySelectorAll('.follow-btn').forEach((b) => {
-      const f = state.following.has(b.dataset.id);
-      b.textContent = f ? 'A seguir' : 'Seguir';
-      b.classList.toggle('following', f);
-    });
-  }
-  function scheduleFollowSync() {
-    debounce('follow', async () => {
-      if (!state.user) return;
-      const before = state.following.size;
-      await loadFollowing();
-      refreshFollowButtons();
-      if (isVisible('profileView')) {
-        loadFollowCounts();
-        if (state.following.size !== before) loadSuggestions();
-      }
-    });
-  }
-
-  // ---- matérias ----
-  function onSubjectChange(payload) {
-    const type = payload.eventType;
-    if (type === 'DELETE') {
-      const id = payload.old?.id;
-      if (!id || !state.subjects.some((s) => s.id === id)) return;
-      if (state.subjectId === id) {
-        state.subjectId = null;
-        toast('Esta matéria foi removida em outro aparelho.');
-        loadSubjects().then(() => navigate('dashboard'));
-        return;
-      }
-    } else if (type === 'UPDATE' && payload.new?.id === state.subjectId) {
-      const row = payload.new;
-      $('subjectTitle').textContent = row.name;
-      $('breadcrumb').textContent = '📓 ' + row.name;
-      const notes = $('notes');
-      if (row.notes !== state.lastSavedNotes && notes.value !== (row.notes || '')) {
-        if (document.activeElement === notes) toast('As anotações foram alteradas em outro aparelho.');
-        else notes.value = row.notes || '';
-      }
-    }
-    debounce('subjects', async () => { await loadSubjects(); if (isVisible('dashboard')) loadDashboardStats(); });
-  }
-
-  // ---- grupos e mensagens ----
-  function onGroupChange(payload) {
-    if (payload.eventType === 'DELETE') {
-      const id = payload.old?.id;
-      state.groups = state.groups.filter((g) => g.id !== id);
-      if (id && id === state.groupId) { toast('Este grupo foi removido.'); loadGroups(); return; }
-    } else if (payload.new?.id) {
-      const row = payload.new, i = state.groups.findIndex((g) => g.id === row.id);
-      if (i >= 0) state.groups[i] = { id: row.id, name: row.name }; else state.groups.unshift({ id: row.id, name: row.name });
-      if (row.id === state.groupId) $('groupChatTitle').textContent = '👥 ' + row.name;
-    }
-    if (isVisible('groupsView') && !state.groupId) debounce('groups', loadGroups);
-  }
-
-  function onGroupMessageAnywhere(m) {
-    if (m.user_id === me()) return;
-    if (state.groupId === m.group_id && isVisible('groupsView')) return; // o chat aberto já recebe pelo próprio canal
-    const g = state.groups.find((x) => x.id === m.group_id);
-    bumpBadge('groupsView');
-    toast(`💬 Nova mensagem${g ? ' em ' + g.name : ' no grupo'}`);
-  }
-
-  async function onIncomingDm(m) {
-    if (m.receiver_id !== me()) return;
-    if (state.dmUserId === m.sender_id && isVisible('messagesView')) return;
-    bumpBadge('messagesView');
-    toast(`✉️ Nova mensagem de @${await usernameOf(m.sender_id)}`);
-  }
-
-  function onNewNotification() {
-    bumpBadge('notificationsView');
-    toast('🔔 Nova notificação');
-    if (isVisible('notificationsView')) loadNotifications();
-  }
-
   function setupRealtime() {
     const uid = me();
-    const pc = (event, table, extra = {}) => ({ event, schema: 'public', table, ...extra });
+    setChan('feed', sb.channel('feed')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'posts' }, (p) => onNewPost(p.new))
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'posts' }, (p) => { if (UUID_RE.test(p.old?.id || '')) $('post-' + p.old.id)?.remove(); })
+      .subscribe());
+    setChan('tasks', sb.channel('tasks-' + uid)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks', filter: `user_id=eq.${uid}` }, refreshTasks)
+      .subscribe());
     const onReq = () => { if (isVisible('messagesView')) refreshDmSidebar(); };
-
-    // Canal 1: feed, comentários, perfis e banner
-    setChan('rt-feed', sb.channel('rt-feed-' + uid)
-      .on('postgres_changes', pc('INSERT', 'posts'), (p) => { onNewPost(p.new); touchAdmin(); })
-      .on('postgres_changes', pc('UPDATE', 'posts'), (p) => onPostUpdated(p.new))
-      .on('postgres_changes', pc('DELETE', 'posts'), (p) => { $('post-' + p.old.id)?.remove(); touchAdmin(); })
-      .on('postgres_changes', pc('INSERT', 'post_comments'), (p) => onCommentInsert(p.new))
-      .on('postgres_changes', pc('DELETE', 'post_comments'), (p) => onCommentDelete(p.old))
-      .on('postgres_changes', pc('*', 'profiles'), onProfileChange)
-      .on('postgres_changes', pc('*', 'global_announcements'), () => loadGlobalBanner())
-      .subscribe(trackStatus('rt-feed')));
-
-    // Canal 2: estudos (tarefas e matérias). DELETE não aceita filtro, por isso há ouvintes sem filtro.
-    setChan('rt-study', sb.channel('rt-study-' + uid)
-      .on('postgres_changes', pc('*', 'tasks', { filter: `user_id=eq.${uid}` }), () => debounce('tasks', refreshTasks, 150))
-      .on('postgres_changes', pc('DELETE', 'tasks'), () => debounce('tasks', refreshTasks, 400))
-      .on('postgres_changes', pc('*', 'subjects', { filter: `user_id=eq.${uid}` }), onSubjectChange)
-      .on('postgres_changes', pc('DELETE', 'subjects'), onSubjectChange)
-      .subscribe(trackStatus('rt-study')));
-
-    // Canal 3: social (seguidores, convites, notificações, mensagens e grupos)
-    setChan('rt-social', sb.channel('rt-social-' + uid)
-      .on('postgres_changes', pc('INSERT', 'followers', { filter: `following_id=eq.${uid}` }), scheduleFollowSync)
-      .on('postgres_changes', pc('INSERT', 'followers', { filter: `follower_id=eq.${uid}` }), scheduleFollowSync)
-      .on('postgres_changes', pc('DELETE', 'followers'), scheduleFollowSync)
-      .on('postgres_changes', pc('*', 'contact_requests', { filter: `receiver_id=eq.${uid}` }), onReq)
-      .on('postgres_changes', pc('*', 'contact_requests', { filter: `sender_id=eq.${uid}` }), onReq)
-      .on('postgres_changes', pc('DELETE', 'contact_requests'), onReq)
-      .on('postgres_changes', pc('INSERT', 'notifications', { filter: `user_id=eq.${uid}` }), onNewNotification)
-      .on('postgres_changes', pc('INSERT', 'direct_messages', { filter: `receiver_id=eq.${uid}` }), (p) => onIncomingDm(p.new))
-      .on('postgres_changes', pc('INSERT', 'group_messages'), (p) => onGroupMessageAnywhere(p.new))
-      .on('postgres_changes', pc('*', 'groups'), onGroupChange)
-      .subscribe(trackStatus('rt-social')));
-
-    if (realtimeBound) return;
-    realtimeBound = true;
-    // Abas dormindo perdem o WebSocket: ao voltar depois de 30 s (ou ao reconectar a internet), ressincroniza.
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) hiddenAt = Date.now();
-      else if (hiddenAt && Date.now() - hiddenAt > 30000) { hiddenAt = 0; resyncVisible(); }
-    });
-    window.addEventListener('online', resyncVisible);
+    setChan('requests', sb.channel('requests-' + uid)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'contact_requests', filter: `receiver_id=eq.${uid}` }, onReq)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'contact_requests', filter: `sender_id=eq.${uid}` }, onReq)
+      .subscribe());
+    setChan('notifs', sb.channel('notifs-' + uid)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications', filter: `user_id=eq.${uid}` }, () => {
+        toast('🔔 Nova notificação'); if (isVisible('notificationsView')) loadNotifications();
+      }).subscribe());
+    setChan('banner', sb.channel('banner')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'global_announcements' }, loadGlobalBanner)
+      .subscribe());
   }
 
   // ============================================================
@@ -1599,6 +1412,7 @@
     'copy-link': (el) => copyPostLink(el.dataset.post),
     'send-contact': (el) => sendContactRequest(el.dataset.id, el.dataset.name, el.dataset.resend),
     'respond-request': (el) => respondRequest(el.dataset.id, el.dataset.status, !!el.dataset.close),
+    'block-user': (el) => toggleBlock(el.dataset.id, el.dataset.blocked === '1'),
     'open-dm': (el) => openDm(el.dataset.id, el.dataset.name),
     'open-dm-modal': (el) => { closeModal(); navigate('messagesView'); openDm(el.dataset.id, el.dataset.name); },
     'toggle-task': (el) => toggleTask(el.dataset.id, el.dataset.done === '1'),
@@ -1606,23 +1420,24 @@
     'delete-content': (el) => deleteContent(el.dataset.id),
     'open-subject': (el) => openSubject(el.dataset.id),
     'enter-group': (el) => enterGroup(el.dataset.id),
+    'invite-member': () => openInviteMember(),
+    'add-member': (el) => addMember(el.dataset.id),
     'back-groups': () => loadGroups(),
     'close-banner': () => { $('systemGlobalBanner').innerHTML = ''; },
     'load-more': () => loadPosts(false),
     'save-quick-note': () => saveQuickNote(),
     'admin-toggle-pro': (el) => adminTogglePro(el.dataset.id, el.dataset.pro === '1'),
     'admin-toggle-role': (el) => adminToggleRole(el.dataset.id, el.dataset.role),
+    'admin-toggle-ban': (el) => adminToggleBan(el.dataset.id, el.dataset.banned === '1'),
     'admin-publish-banner': () => adminPublishBanner(),
     'admin-clear-banner': () => adminClearBanner(),
     'admin-delete-post': (el) => adminDeletePost(el.dataset.id)
   };
-
   function setupDelegation() {
     document.addEventListener('click', (e) => {
       const el = e.target.closest('[data-act]');
       if (!el) return;
-      // botão interno de um card clicável não deve disparar o card também
-      const fn = actions[el.dataset.act];
+      const fn = Object.prototype.hasOwnProperty.call(actions, el.dataset.act) ? actions[el.dataset.act] : null;
       if (fn) fn(el, e);
     });
     document.addEventListener('keydown', (e) => {
@@ -1640,7 +1455,6 @@
       }
     });
   }
-
   function bindControls() {
     $('postFileInput').addEventListener('change', async (e) => {
       const file = e.target.files[0]; if (!file) return;
@@ -1648,7 +1462,7 @@
         toast('A carregar mídia para o post...');
         state.postFileUrl = await uploadFile(file, 'posts', IMG_TYPES);
         toast('Mídia pronta para publicar!');
-      } catch (err) { toast('Erro ao enviar ficheiro: ' + err.message); state.postFileUrl = null; e.target.value = ''; }
+      } catch (err) { toast('Erro ao enviar ficheiro: ' + uploadErr(err)); state.postFileUrl = null; e.target.value = ''; }
     });
     $('createPostBtn').addEventListener('click', createPost);
     $('newSubjectBtn').addEventListener('click', createSubject);
@@ -1668,24 +1482,24 @@
     $('dmSendBtn').addEventListener('click', sendDm);
     $('dmInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); sendDm(); } });
     $('userSearchInput').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(searchUsers, 300); });
+    // O is_pro só é ativado por webhook verificado do gateway de pagamento (Edge Function), nunca pelo cliente.
     $('subscribeProBtn').addEventListener('click', () =>
       toast(state.profile?.is_pro ? 'Você já é PRO. Obrigado! ⭐' : 'Os pagamentos do plano PRO chegam em breve.'));
   }
-
   function initApp() {
     if (state.initialized) return;
     state.initialized = true;
     bindControls();
     loadGlobalBanner();
     loadFollowing().then(() => { loadPosts(true).then(gotoPostFromHash); });
-    loadSubjects(); loadTasks(); loadGroups();
+    loadSubjects(); loadTasks();
     setupRealtime();
   }
 
   // ---------- Arranque ----------
   document.addEventListener('DOMContentLoaded', () => {
     setupTheme(); setupAuth(); setupNavigation(); setupDelegation();
-    if (!sb) { showAuth(); $('authMsg').textContent = 'Erro ao carregar o Supabase. Verifique config.js e a conexão.'; return; }
+    if (!sb) { showAuth(); $('authMsg').textContent = bootError || 'Erro ao carregar o Supabase. Verifique config.js e a conexão.'; return; }
     sb.auth.onAuthStateChange((evt) => { if (evt === 'SIGNED_OUT' && state.user) location.reload(); });
     checkUser();
   });
